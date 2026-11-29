@@ -24,7 +24,7 @@ Member lookups aren't cached: a removed member is refused on the next request.
 When `authorizer.mode` is `authzen` (default), every valid service request calls `POST {url}/access/v1/evaluation` live (no caching, fail closed):
 
 - **Subject:** `{ "type": "operator", "id": "<operator_id>", "properties": { "issuer": "…", "email"?: "…", "client_id"?: "…", "claims"?: { … } } }`.
-- **Action:** `{ "name": "<METHOD>", "properties": { "service": "…", "method": "…", "path": "<upstream_path>", "route"?: "<template>", "acting_as"?: "<member_id>", "acting_as_principal"?: "person"|"service_account", "reason"?: "…" } }`.
+- **Action:** `{ "name": "<METHOD>", "properties": { "service": "…", "method": "…", "path": "<upstream_path>", "route"?: "<template>", "acting_as"?: "<member_id>", "acting_as_type"?: "user"|"service_account", "reason"?: "…" } }`.
 - **Resource:**
   - When a node chain was resolved: `{ "type": "<leaf_kind>", "id": "<leaf_id>", "properties": { "service": "…", "root_id": "…", "<kind>_id": "…", "nodes": […], "params"?: {…}, "plat5_permissions"?: […] } }`.
   - When unscoped: `{ "type": "service", "id": "<service>", "properties": { "service": "…", "path": "<upstream_path>", "route"?: "<template>", "params"?: {…} } }`.

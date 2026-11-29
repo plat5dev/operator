@@ -34,18 +34,18 @@ Neither gateway calls the other. This gateway serves no UI, stores no accounts, 
 | Who is calling | An operator | A person or service account |
 | How the target is named | `/services/{service}/{upstream_path…}`, by node id | Slugs or ids in the edge path, rewritten to the service's path |
 | Who may call | Decided live by the AuthZEN authorizer (or any authenticated operator when `authorizer.mode: disabled`) | The ancestor rule over the caller's bindings, or customer AuthZEN PDP |
-| What the service is told | The upstream path; the chain, when the route names a node; `X-Plat5-Operator-Id`; the member and its principal only when acting as one | The rewritten path, the chain, the member and its principal; on a user route, the user id |
+| What the service is told | The upstream path; the chain, when the route names a node; `X-Plat5-Operator-Id`; the member only when acting as one | The rewritten path, the chain, the member; on a user route, the user id |
 | Where it's recorded | The operator audit log | The tree's audit log |
 
 The operator is the actor. The service and path are the target. The service implements the action against the path. It may record who acted, from the headers, but it never decides access from them: access is the front door's.
 
-The operator id is not a customer member, not a principal, and not a customer IdP subject. It's never written into the path.
+The operator id is not a customer member, not a customer user, and not a customer IdP subject. It's never written into the path.
 
 ## Principles
 
 1. **The operator is the actor; `/services/{service}/{path}` is the target.** Node ids in the path, never slugs. The operator id is never in the path.
 2. **One-way dependency onto Plat5.** Plat5 knows nothing about the operator plane. This gateway never calls Plat5's customer gateway; it reads Plat5's control-plane feed optionally for service/route discovery and calls Plat5 identity's documented service API for node chains and member checks.
-3. **Services are told what Plat5's gateway would tell them, and no more.** The route node's chain; a member id and its principal only when acting as a member; and the operator in this plane's own header, `X-Plat5-Operator-Id`.
+3. **Services are told what Plat5's gateway would tell them, and no more.** The route node's chain; a member id only when acting as a member; and the operator in this plane's own header, `X-Plat5-Operator-Id`.
 4. **A member id only by saying so.** `X-Plat5-As-Member`, on a node-scoped request, for a member active in the route node's tree. Access is still the operator's (decided by the authorizer), never the member's.
 5. **Every authenticated request is recorded before it's answered.** Audit is on or off for the deployment, and on by default.
 6. **The operator IdP is the only source of who is an operator.** No accounts, passwords, or sessions here.

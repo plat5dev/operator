@@ -286,7 +286,7 @@ func TestOperator(t *testing.T) {
 		}
 		e := events[0]
 		acting, _ := e["acting_as"].(map[string]any)
-		if str(acting, "member_id") != dana || str(acting, "principal") != "person" || str(e, "root_id") != org ||
+		if str(acting, "member_id") != dana || str(acting, "type") != "user" || str(e, "root_id") != org ||
 			str(e, "route") != "/nodes/{node_id}/children/{kind}" || str(e, "created_id") != project ||
 			str(e, "outcome") != "responded" {
 			t.Fatalf("event %v", e)
@@ -337,13 +337,12 @@ func TestOperator(t *testing.T) {
 			"X-Plat5-Organization-Id: " + org,
 			"X-Plat5-Project-Id: " + project,
 			"X-Plat5-Member-Id: " + dana,
-			"X-Plat5-Principal: person",
 		} {
 			if !strings.Contains(r.raw, want) {
 				t.Errorf("echo lacks %q:\n%s", want, r.raw)
 			}
 		}
-		for _, never := range []string{"Authorization:", "X-Plat5-As-Member:", forgedMemberID, "X-Plat5-Operator-Id: forged"} {
+		for _, never := range []string{"Authorization:", "X-Plat5-As-Member:", "X-Plat5-Principal:", forgedMemberID, "X-Plat5-Operator-Id: forged"} {
 			if strings.Contains(r.raw, never) {
 				t.Errorf("echo has %q:\n%s", never, r.raw)
 			}

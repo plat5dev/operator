@@ -91,11 +91,11 @@ func newFake() *fake {
 			liarID:      node(otherID, "project", nil),
 		},
 		members: map[string]map[string]any{
-			orgID + "/" + danaID:      {"id": danaID, "principal": "person", "status": "active"},
-			orgID + "/" + ciID:        {"id": ciID, "principal": "service_account", "status": "active"},
-			orgID + "/" + goneID:      {"id": goneID, "principal": "person", "status": "removed"},
-			orgID + "/" + suspendedID: {"id": suspendedID, "principal": "person", "status": "suspended"},
-			orgID + "/" + strangeID:   {"id": strangeID, "principal": "operator", "status": "active"},
+			orgID + "/" + danaID:      {"id": danaID, "type": "user", "status": "active"},
+			orgID + "/" + ciID:        {"id": ciID, "type": "service_account", "status": "active"},
+			orgID + "/" + goneID:      {"id": goneID, "type": "user", "status": "removed"},
+			orgID + "/" + suspendedID: {"id": suspendedID, "type": "user", "status": "suspended"},
+			orgID + "/" + strangeID:   {"id": strangeID, "type": "operator", "status": "active"},
 		},
 	}
 }
@@ -164,7 +164,7 @@ func TestMember(t *testing.T) {
 	c := New(srv.URL, nil)
 	ctx := context.Background()
 
-	for member, want := range map[string]string{danaID: "person", ciID: "service_account"} {
+	for member, want := range map[string]string{danaID: "user", ciID: "service_account"} {
 		got, err := c.Member(ctx, orgID, member, "req-1")
 		if err != nil || got != want {
 			t.Fatalf("%s: %q, %v", member, got, err)
@@ -176,7 +176,7 @@ func TestMember(t *testing.T) {
 		}
 	}
 	if _, err := c.Member(ctx, orgID, strangeID, "req-1"); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("unknown principal: %v", err)
+		t.Fatalf("unknown member type: %v", err)
 	}
 	// Not cached: removal is seen at once.
 	f.members[orgID+"/"+danaID]["status"] = "removed"

@@ -81,8 +81,8 @@ type Actor struct {
 
 // ActingAs is the member an X-Plat5-As-Member request acted as, once the member passed the check.
 type ActingAs struct {
-	MemberID  string `json:"member_id"`
-	Principal string `json:"principal"`
+	MemberID string `json:"member_id"`
+	Type     string `json:"type"`
 }
 
 // Node is one node of the route node's chain.

@@ -101,7 +101,7 @@ func (fakeIdentity) Member(_ context.Context, rootID, memberID, _ string) (strin
 	}
 	switch memberID {
 	case danaID:
-		return "person", nil
+		return "user", nil
 	case ciID:
 		return "service_account", nil
 	case downMemberID:
@@ -409,11 +409,11 @@ func TestActingAsMember(t *testing.T) {
 		name, path, member string
 		want               map[string]string
 	}{
-		{"person", "/nodes/" + orgID + "/children/project", danaID,
-			map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Member-Id": danaID, "X-Plat5-Principal": "person"}},
+		{"user", "/nodes/" + orgID + "/children/project", danaID,
+			map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Member-Id": danaID}},
 		{"service account, escaped path", "/nodes/%30" + costCenterID[1:] + "/children/x%20y", ciID,
 			map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Project-Id": projectID, "X-Plat5-Cost-Center-Id": costCenterID,
-				"X-Plat5-Member-Id": ciID, "X-Plat5-Principal": "service_account"}},
+				"X-Plat5-Member-Id": ciID}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -11,7 +11,7 @@ An event is one request, not one change. A service may add what changed ([detail
 | Piece | Says | Owner |
 |-------|------|-------|
 | Actor | The operator, from the token | This gateway (authentication) |
-| Acting as | The member the operator acted as, and its principal | This gateway (`X-Plat5-As-Member`, checked against identity) |
+| Acting as | The member the operator acted as, and its type (`user` or `service_account`) | This gateway (`X-Plat5-As-Member`, checked against identity) |
 | Reason | Ticket or incident reference | This gateway (`X-Plat5-Operator-Reason`) |
 | Nodes | The route node's chain, root first | This gateway (identity) |
 | Action | Service, method, matched route template + params (or raw upstream path) | This gateway (routing) |

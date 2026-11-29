@@ -9,8 +9,8 @@ CREATE TABLE audit_events (
     actor_email         TEXT,
     actor_client_id     TEXT,
     acting_as_member_id TEXT,
-    acting_as_principal TEXT
-        CHECK (acting_as_principal IN ('person', 'service_account')),
+    acting_as_type      TEXT
+        CHECK (acting_as_type IN ('user', 'service_account')),
     reason              TEXT,
     -- The route node's chain, root first: as sent, and its ids for the GIN index.
     root_id             TEXT,
@@ -42,7 +42,7 @@ CREATE TABLE audit_events (
     CHECK (jsonb_array_length(nodes) = cardinality(node_ids)),
     CHECK (route IS NOT NULL OR cardinality(node_ids) = 0),
     -- A member acted as is checked in the chain's root.
-    CHECK ((acting_as_member_id IS NULL) = (acting_as_principal IS NULL)),
+    CHECK ((acting_as_member_id IS NULL) = (acting_as_type IS NULL)),
     CHECK (acting_as_member_id IS NULL OR root_id IS NOT NULL)
 ) PARTITION BY RANGE (occurred_at);
 
@@ -70,12 +70,12 @@ BEGIN
     END IF;
     IF NEW.outcome = 'pending'
         OR (NEW.id, NEW.occurred_at, NEW.request_id, NEW.actor_issuer, NEW.actor_operator_id,
-            NEW.actor_email, NEW.actor_client_id, NEW.acting_as_member_id, NEW.acting_as_principal,
+            NEW.actor_email, NEW.actor_client_id, NEW.acting_as_member_id, NEW.acting_as_type,
             NEW.reason, NEW.root_id, NEW.nodes, NEW.node_ids, NEW.service, NEW.method, NEW.route,
             NEW.params, NEW.path, NEW.ip, NEW.user_agent)
            IS DISTINCT FROM
            (OLD.id, OLD.occurred_at, OLD.request_id, OLD.actor_issuer, OLD.actor_operator_id,
-            OLD.actor_email, OLD.actor_client_id, OLD.acting_as_member_id, OLD.acting_as_principal,
+            OLD.actor_email, OLD.actor_client_id, OLD.acting_as_member_id, OLD.acting_as_type,
             OLD.reason, OLD.root_id, OLD.nodes, OLD.node_ids, OLD.service, OLD.method, OLD.route,
             OLD.params, OLD.path, OLD.ip, OLD.user_agent)
     THEN

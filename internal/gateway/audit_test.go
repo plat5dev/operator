@@ -105,7 +105,7 @@ func TestAuditForwarded(t *testing.T) {
 	delete(got, "occurred_at")
 	want := map[string]any{
 		"actor":     map[string]any{"issuer": "https://idp.test", "operator_id": "op_1", "email": "a@x.test", "client_id": "operator-console"},
-		"acting_as": map[string]any{"member_id": danaID, "principal": "person"},
+		"acting_as": map[string]any{"member_id": danaID, "type": "user"},
 		"reason":    "ZD-4821",
 		"root_id":   orgID,
 		"nodes": []any{

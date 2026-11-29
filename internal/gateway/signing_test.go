@@ -20,7 +20,6 @@ func TestCanonicalPayloadSortsAndFilters(t *testing.T) {
 		"X-Plat5-Organization-Id": {"01jbw"},
 		"X-Plat5-Operator-Id":     {"op-1"},
 		"X-Plat5-Member-Id":       {"01jby"},
-		"X-Plat5-Principal":       {"person"},
 		"X-Other":                 {"ignored"},
 	}
 	got := CanonicalPayload("k-2026-11", 1700000000, "post", "/projects/01jbx/plans?limit=10", "req-1", h)
@@ -33,7 +32,6 @@ func TestCanonicalPayloadSortsAndFilters(t *testing.T) {
 		"x-plat5-member-id:01jby\n" +
 		"x-plat5-operator-id:op-1\n" +
 		"x-plat5-organization-id:01jbw\n" +
-		"x-plat5-principal:person\n" +
 		"x-plat5-project-id:01jbx\n"
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)

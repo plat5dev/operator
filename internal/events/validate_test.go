@@ -18,7 +18,7 @@ func intentJSON(t *testing.T, over map[string]any) []byte {
 	m := map[string]any{
 		"occurred_at": "2026-10-09T18:30:00.123456Z",
 		"actor":       map[string]any{"issuer": "https://idp.test", "operator_id": "op_1", "email": nil, "client_id": "console"},
-		"acting_as":   map[string]any{"member_id": "01jbyb0d1e2f3g4h5j6k7m8n9p", "principal": "person"},
+		"acting_as":   map[string]any{"member_id": "01jbyb0d1e2f3g4h5j6k7m8n9p", "type": "user"},
 		"root_id":     "01jbx9q3t5vk8m2n4p6r7s8t9w",
 		"nodes":       []any{map[string]any{"kind": "organization", "id": "01jbx9q3t5vk8m2n4p6r7s8t9w"}, map[string]any{"kind": "project", "id": "01jbx9r2c4dk6m8n0p2q4r6s8t"}},
 		"service":     "identity",
@@ -63,7 +63,7 @@ func TestParseIntent(t *testing.T) {
 	if in.Actor.Email != nil || *in.Actor.ClientID != "console" || *in.Service != "identity" || in.Path != nil ||
 		in.Params["node_id"] != "01jbx9r2c4dk6m8n0p2q4r6s8t" || *in.UserAgent != "curl/8" || *in.RootID != "01jbx9q3t5vk8m2n4p6r7s8t9w" ||
 		len(in.Nodes) != 2 || in.Nodes[1] != (Node{Kind: "project", ID: "01jbx9r2c4dk6m8n0p2q4r6s8t"}) ||
-		*in.ActingAs != (ActingAs{MemberID: "01jbyb0d1e2f3g4h5j6k7m8n9p", Principal: "person"}) {
+		*in.ActingAs != (ActingAs{MemberID: "01jbyb0d1e2f3g4h5j6k7m8n9p", Type: "user"}) {
 		t.Fatalf("%+v", in)
 	}
 
@@ -134,8 +134,8 @@ func TestParseIntentInvalid(t *testing.T) {
 		{"no root", "r", map[string]any{"root_id": nil}, "root_id"},
 		{"root without nodes", "r", map[string]any{"nodes": []any{}, "acting_as": nil}, "root_id"},
 		{"acting as without nodes", "r", map[string]any{"nodes": []any{}, "root_id": nil}, "acting_as"},
-		{"acting as no member", "r", map[string]any{"acting_as": map[string]any{"principal": "person"}}, "acting_as.member_id"},
-		{"acting as an operator", "r", map[string]any{"acting_as": map[string]any{"member_id": "01jbyb7g8h9j0k1m2n3p4q5r6s", "principal": "operator"}}, "acting_as.principal"},
+		{"acting as no member", "r", map[string]any{"acting_as": map[string]any{"type": "user"}}, "acting_as.member_id"},
+		{"acting as an operator", "r", map[string]any{"acting_as": map[string]any{"member_id": "01jbyb7g8h9j0k1m2n3p4q5r6s", "type": "operator"}}, "acting_as.type"},
 		{"no ip", "r", map[string]any{"ip": nil}, "ip"},
 		{"user agent too long", "r", map[string]any{"user_agent": strings.Repeat("é", maxUserAgentLen+1)}, "user_agent"},
 		{"wrong type", "r", map[string]any{"method": 7}, "method"},

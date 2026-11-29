@@ -27,12 +27,12 @@ BEGIN
     IF NEW.outcome = 'pending'
         OR NEW.finalized_seq IS NULL
         OR (NEW.id, NEW.occurred_at, NEW.request_id, NEW.actor_issuer, NEW.actor_operator_id,
-            NEW.actor_email, NEW.actor_client_id, NEW.acting_as_member_id, NEW.acting_as_principal,
+            NEW.actor_email, NEW.actor_client_id, NEW.acting_as_member_id, NEW.acting_as_type,
             NEW.reason, NEW.root_id, NEW.nodes, NEW.node_ids, NEW.service, NEW.method, NEW.route,
             NEW.params, NEW.path, NEW.ip, NEW.user_agent)
            IS DISTINCT FROM
            (OLD.id, OLD.occurred_at, OLD.request_id, OLD.actor_issuer, OLD.actor_operator_id,
-            OLD.actor_email, OLD.actor_client_id, OLD.acting_as_member_id, OLD.acting_as_principal,
+            OLD.actor_email, OLD.actor_client_id, OLD.acting_as_member_id, OLD.acting_as_type,
             OLD.reason, OLD.root_id, OLD.nodes, OLD.node_ids, OLD.service, OLD.method, OLD.route,
             OLD.params, OLD.path, OLD.ip, OLD.user_agent)
     THEN

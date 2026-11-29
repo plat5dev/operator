@@ -119,7 +119,7 @@ func TestStoreList(t *testing.T) {
 			in.Actor.OperatorID = "op_2"
 		}
 		if i == 3 {
-			in.ActingAs = &ActingAs{MemberID: "01jbyb0d1e2f3g4h5j6k7m8n9p", Principal: "person"}
+			in.ActingAs = &ActingAs{MemberID: "01jbyb0d1e2f3g4h5j6k7m8n9p", Type: "user"}
 		}
 		if _, err := s.CreateIntent(ctx, in); err != nil {
 			t.Fatal(err)

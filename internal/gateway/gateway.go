@@ -37,7 +37,7 @@ type Authenticator interface {
 // the real one. Errors are the identity package's.
 type Identity interface {
 	Chain(ctx context.Context, nodeID, requestID string) ([]identity.Node, error)
-	Member(ctx context.Context, rootID, memberID, requestID string) (principal string, err error)
+	Member(ctx context.Context, rootID, memberID, requestID string) (memberType string, err error)
 }
 
 // Authorizer decides whether an operator may perform an action. *authorizer.Client is
@@ -97,7 +97,6 @@ const (
 	reasonHeader     = "X-Plat5-Operator-Reason"
 	operatorHeader   = "X-Plat5-Operator-Id"
 	memberHeader     = "X-Plat5-Member-Id"
-	principalHeader  = "X-Plat5-Principal"
 	preflightMethods = "GET, HEAD, POST, PUT, PATCH, DELETE"
 	preflightHeaders = "Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent"
 	maxMemberIDLen   = 256
@@ -190,7 +189,6 @@ type forward struct {
 	operatorID string
 	chain      []identity.Node
 	member     string
-	principal  string
 }
 
 type forwardKey struct{}
@@ -236,7 +234,6 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 			}
 			if f.member != "" {
 				h.Set(memberHeader, f.member)
-				h.Set(principalHeader, f.principal)
 			}
 			if g.signer != nil {
 				h.Set(SignatureHeader, g.signer.SignNow(pr.Out.Method, pr.Out.URL.RequestURI(), reqID, h))
@@ -298,9 +295,9 @@ func kindHeader(kind string) string {
 }
 
 type resolved struct {
-	chain     []identity.Node
-	principal string
-	err       error
+	chain      []identity.Node
+	memberType string
+	err        error
 }
 
 func (r resolved) found() []identity.Node {
@@ -323,7 +320,7 @@ func (g *Gateway) resolve(ctx context.Context, id string, res *routes.Resolution
 	if out.err != nil || member == "" {
 		return out
 	}
-	out.principal, out.err = g.identity.Member(ctx, out.chain[0].ID, member, id)
+	out.memberType, out.err = g.identity.Member(ctx, out.chain[0].ID, member, id)
 	return out
 }
 
@@ -534,7 +531,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 9. Forward.
 	f := &forward{res: match, operatorID: op.ID, chain: res.chain}
 	if asMember != "" {
-		f.member, f.principal = asMember, res.principal
+		f.member = asMember
 	}
 	r = r.WithContext(context.WithValue(r.Context(), forwardKey{}, f))
 	if state != nil {
@@ -566,7 +563,7 @@ func buildAuthZENSubject(op *auth.Operator) authorizer.Subject {
 	}
 }
 
-func buildAuthZENAction(method string, m *routes.Resolution, asMember, principal, reason string) authorizer.Action {
+func buildAuthZENAction(method string, m *routes.Resolution, asMember, memberType, reason string) authorizer.Action {
 	props := map[string]any{
 		"service": m.Service,
 		"method":  method,
@@ -577,8 +574,8 @@ func buildAuthZENAction(method string, m *routes.Resolution, asMember, principal
 	}
 	if asMember != "" {
 		props["acting_as"] = asMember
-		if principal != "" {
-			props["acting_as_principal"] = principal
+		if memberType != "" {
+			props["acting_as_type"] = memberType
 		}
 	}
 	if reason != "" {
@@ -627,7 +624,7 @@ func buildAuthZENResource(m *routes.Resolution, chain []identity.Node) authorize
 func buildAuthZENRequest(op *auth.Operator, m *routes.Resolution, method string, res resolved, asMember, reason, ip, reqID string) authorizer.Request {
 	return authorizer.Request{
 		Subject:  buildAuthZENSubject(op),
-		Action:   buildAuthZENAction(method, m, asMember, res.principal, reason),
+		Action:   buildAuthZENAction(method, m, asMember, res.memberType, reason),
 		Resource: buildAuthZENResource(m, res.found()),
 		Context: map[string]any{
 			"client_ip":  ip,
@@ -681,8 +678,8 @@ func intent(r *http.Request, id string, at time.Time, ip string, op *auth.Operat
 		root := chain[0].ID
 		in.RootID = &root
 	}
-	if res.principal != "" {
-		in.ActingAs = &audit.ActingAs{MemberID: member, Principal: res.principal}
+	if res.memberType != "" {
+		in.ActingAs = &audit.ActingAs{MemberID: member, Type: res.memberType}
 	}
 	return in
 }
@@ -724,7 +721,7 @@ func (g *Gateway) logRequest(r *http.Request, id string, op *auth.Operator, m *r
 		if chain := res.found(); len(chain) > 0 {
 			attrs = append(attrs, "root_id", chain[0].ID, "node_id", chain[len(chain)-1].ID)
 		}
-		if res.principal != "" {
+		if res.memberType != "" {
 			attrs = append(attrs, "member_id", member)
 		}
 	}

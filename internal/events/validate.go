@@ -86,8 +86,8 @@ type actorBody struct {
 }
 
 type actingAsBody struct {
-	MemberID  *string `json:"member_id"`
-	Principal *string `json:"principal"`
+	MemberID *string `json:"member_id"`
+	Type     *string `json:"type"`
 }
 
 type nodeBody struct {
@@ -226,10 +226,10 @@ func ParseIntent(requestID string, body []byte, now time.Time) (*Intent, error) 
 			bad.add("acting_as")
 		case a.MemberID == nil || *a.MemberID == "" || len(*a.MemberID) > maxIDLen || !storable(*a.MemberID):
 			bad.add("acting_as.member_id")
-		case a.Principal == nil || (*a.Principal != "person" && *a.Principal != "service_account"):
-			bad.add("acting_as.principal")
+		case a.Type == nil || (*a.Type != "user" && *a.Type != "service_account"):
+			bad.add("acting_as.type")
 		default:
-			in.ActingAs = &ActingAs{MemberID: *a.MemberID, Principal: *a.Principal}
+			in.ActingAs = &ActingAs{MemberID: *a.MemberID, Type: *a.Type}
 		}
 	}
 

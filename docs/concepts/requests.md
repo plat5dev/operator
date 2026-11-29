@@ -71,14 +71,13 @@ X-Plat5-Operator-Reason: ZD-4821
 → POST /nodes/01jbx9q3…/children/project
   X-Plat5-Organization-Id: 01jbx9q3…
   X-Plat5-Member-Id: 01jbyb0d…
-  X-Plat5-Principal: person
   X-Plat5-Operator-Id: 00u1abc
 ```
 
 - **Requires a resolved node.** Sending `X-Plat5-As-Member` on a request with no `node` (unscoped route or unlisted path), or sending an empty, malformed, or repeated value, is **400** `INVALID_REQUEST`.
 - **The member must be active in the node's tree.** Identity's member lookup in the chain's root must answer `status: active`. Anything else is **400**.
-- **Authorized by AuthZEN.** Whether an operator may act as a member on a given route (and whether a reason is required) is decided by the AuthZEN PDP (`action.properties.acting_as` is set).
-- **The service is told the member and its principal.** `X-Plat5-As-Member` is stripped; the service gets `X-Plat5-Member-Id`, and `X-Plat5-Principal` (`person` or `service_account`).
+- **Authorized by AuthZEN.** Whether an operator may act as a member on a given route (and whether a reason is required) is decided by the AuthZEN PDP (`action.properties.acting_as` and `action.properties.acting_as_type` are set).
+- **The service is told the member.** `X-Plat5-As-Member` is stripped; the service gets `X-Plat5-Member-Id`.
 - **Access is the operator's, never the member's.** The member's bindings are never read or applied.
 - **Both are recorded.** The operator audit log has the operator as `actor` and the member as `acting_as`.
 

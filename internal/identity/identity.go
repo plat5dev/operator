@@ -155,13 +155,13 @@ func (c *Client) cacheChain(chain []Node) {
 	}
 }
 
-// Member is the principal of a member active in the tree rooted at rootID: person or
+// Member is the type of a member active in the tree rooted at rootID: user or
 // service_account. Not cached: a removed member is refused on the next request.
 func (c *Client) Member(ctx context.Context, rootID, memberID, requestID string) (string, error) {
 	var m struct {
-		ID        string `json:"id"`
-		Principal string `json:"principal"`
-		Status    string `json:"status"`
+		ID     string `json:"id"`
+		Type   string `json:"type"`
+		Status string `json:"status"`
 	}
 	status, err := c.get(ctx, "/nodes/"+url.PathEscape(rootID)+"/members/"+url.PathEscape(memberID), requestID, &m)
 	switch {
@@ -171,12 +171,12 @@ func (c *Client) Member(ctx context.Context, rootID, memberID, requestID string)
 		return "", ErrNotActive
 	case status != http.StatusOK:
 		return "", fmt.Errorf("%w: member lookup answered %d", ErrUnavailable, status)
-	case m.ID != memberID || (m.Principal != "person" && m.Principal != "service_account"):
+	case m.ID != memberID || (m.Type != "user" && m.Type != "service_account"):
 		return "", fmt.Errorf("%w: member lookup answered a member that can't be", ErrUnavailable)
 	case m.Status != "active":
 		return "", ErrNotActive
 	}
-	return m.Principal, nil
+	return m.Type, nil
 }
 
 // get decodes a 200 body into dst and returns the status. Err is identity unreachable.

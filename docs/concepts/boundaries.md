@@ -19,7 +19,7 @@ Do not add these because they would be convenient:
 - Guessing node ids by scanning arbitrary path segments for ULIDs
 - A member id without `X-Plat5-As-Member`, or applying the member's bindings or permissions to the request
 - Operator headers, roles, endpoints, or rules in Plat5, or values for Plat5's headers that Plat5 doesn't define. This plane's own headers are `X-Plat5-Operator-Id` (to services) and `X-Plat5-Operator-Reason` (from clients, never forwarded)
-- The customer IdP, or a customer member or principal, as an operator
+- The customer IdP, or a customer member or user, as an operator
 - Calling Plat5's customer gateway, or writing to Plat5's control plane
 - Slug resolution. Operators address nodes by id
 - Filtering a response body, or asking a service to filter by operator

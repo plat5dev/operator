@@ -106,7 +106,7 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 		}
 		batchIndices = append(batchIndices, i)
 		batchItems = append(batchItems, authorizer.BatchItem{
-			Action:   buildAuthZENAction(c.Method, m, asMember, res.principal, reason),
+			Action:   buildAuthZENAction(c.Method, m, asMember, res.memberType, reason),
 			Resource: buildAuthZENResource(m, res.found()),
 		})
 	}
