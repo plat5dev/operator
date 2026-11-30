@@ -31,7 +31,7 @@ LABEL org.opencontainers.image.title="operator-audit" \
 
 COPY --from=builder /out/operator-audit /usr/local/bin/operator-audit
 
-ENV ADDR=:5005
+ENV PORT=5005
 ENV INTERNAL_PORT=8005
 EXPOSE 5005 8005
 USER 10001:65534
@@ -47,7 +47,7 @@ LABEL org.opencontainers.image.title="operator" \
 COPY --from=builder /out/operator /usr/local/bin/operator
 COPY operator.yml /operator.yml
 
-ENV ADDR=:5004
+ENV PORT=5004
 ENV INTERNAL_PORT=8004
 ENV CONFIG_FILE=/operator.yml
 EXPOSE 5004 8004

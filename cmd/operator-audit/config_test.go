@@ -18,7 +18,7 @@ func TestConfigServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Addr != ":5005" || c.InternalPort != "8005" {
+	if c.Port != "5005" || c.InternalPort != "8005" {
 		t.Fatalf("%+v", c)
 	}
 }

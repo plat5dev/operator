@@ -240,27 +240,29 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	return out, hasMore, nil
 }
 
-// Export returns one page of finalized events past after, ascending by
-// finalized_seq, for deployment-wide SIEM / WORM export (GET /internal/events).
-// Returns ErrCursorAhead when after is past export_seq's head (DB reset).
-func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, int64, bool, error) {
+// ExportHead returns the current export_seq head (0 before any event has finalized).
+func (s *Store) ExportHead(ctx context.Context) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-
 	var head int64
 	if err := s.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head); err != nil {
-		return nil, 0, false, fmt.Errorf("export head: %w", err)
+		return 0, fmt.Errorf("export head: %w", err)
 	}
-	if after > head {
-		return nil, 0, false, ErrCursorAhead
-	}
+	return head, nil
+}
+
+// Export returns one page of finalized events past after, ascending by
+// finalized_seq, for deployment-wide SIEM / WORM export (GET /internal/events).
+func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
 
 	rows, err := s.pool.Query(ctx, `SELECT finalized_seq, `+eventColumns+` FROM audit_events
 		WHERE finalized_seq > $1
 		ORDER BY finalized_seq ASC
 		LIMIT $2`, after, limit+1)
 	if err != nil {
-		return nil, 0, false, fmt.Errorf("export events: %w", err)
+		return nil, false, fmt.Errorf("export events: %w", err)
 	}
 	defer rows.Close()
 
@@ -268,22 +270,18 @@ func (s *Store) Export(ctx context.Context, after int64, limit int) ([]*Event, i
 	for rows.Next() {
 		e, err := scanExportEvent(rows)
 		if err != nil {
-			return nil, 0, false, fmt.Errorf("export events: %w", err)
+			return nil, false, fmt.Errorf("export events: %w", err)
 		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, false, fmt.Errorf("export events: %w", err)
+		return nil, false, fmt.Errorf("export events: %w", err)
 	}
 	hasMore := len(out) > limit
 	if hasMore {
 		out = out[:limit]
 	}
-	cursor := after
-	if len(out) > 0 && out[len(out)-1].FinalizedSeq != nil {
-		cursor = *out[len(out)-1].FinalizedSeq
-	}
-	return out, cursor, hasMore, nil
+	return out, hasMore, nil
 }
 
 func scanExportEvent(row pgx.Row) (*Event, error) {

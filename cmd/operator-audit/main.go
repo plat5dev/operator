@@ -144,6 +144,11 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	}()
 
 	handler := events.NewHandler(store, log)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		handler.Head().Follow(ctx, store.ExportHead, events.PollInterval, log)
+	}()
 	public := http.NewServeMux()
 	handler.MountPublic(public)
 	public.HandleFunc("/", apierr.NotFound)
@@ -166,10 +171,10 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	internal.HandleFunc("/", apierr.NotFound)
 
 	servers := []*http.Server{
-		{Addr: cfg.Addr, Handler: withRequest(public, log), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
+		{Addr: net.JoinHostPort("", cfg.Port), Handler: withRequest(public, log), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
 		{Addr: net.JoinHostPort("", cfg.InternalPort), Handler: withRequest(internal, log), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second},
 	}
-	log.Info("starting", "addr", cfg.Addr, "internal_port", cfg.InternalPort, "version", db.LatestVersion())
+	log.Info("starting", "port", cfg.Port, "internal_port", cfg.InternalPort, "version", db.LatestVersion())
 
 	errc := make(chan error, len(servers))
 	for _, srv := range servers {
@@ -234,7 +239,9 @@ func withRequest(next http.Handler, log *slog.Logger) http.Handler {
 					apierr.Internal(rec, r)
 				}
 			}
-			if r.Pattern != "GET /health/live" && r.Pattern != "GET /health/ready" && r.Pattern != "GET /metrics" {
+			quiet := r.Pattern == "GET /health/live" || r.Pattern == "GET /health/ready" || r.Pattern == "GET /metrics" ||
+				(r.Pattern == "GET /internal/events" && rec.Status < 500)
+			if !quiet {
 				route := r.Pattern
 				if route == "" || route == "/" {
 					route = r.Method + " " + r.URL.EscapedPath()

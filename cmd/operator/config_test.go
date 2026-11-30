@@ -27,7 +27,7 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Addr != ":5004" || c.InternalPort != "8004" || c.ConfigFile != "operator.yml" || c.IDClaim != "sub" ||
+	if c.Port != "5004" || c.InternalPort != "8004" || c.ConfigFile != "operator.yml" || c.IDClaim != "sub" ||
 		c.UpstreamTimeout != 30*time.Second || len(c.AllowedOrigins) != 0 || len(c.TrustedProxies) != 0 {
 		t.Fatalf("%+v", c)
 	}
@@ -71,7 +71,7 @@ func TestConfigAuditOff(t *testing.T) {
 
 func TestConfigOrigins(t *testing.T) {
 	m := base()
-	m["ALLOWED_ORIGINS"] = "https://Console.Example.com, http://localhost:5173/"
+	m["CORS_ALLOWED_ORIGINS"] = "https://Console.Example.com, http://localhost:5173/"
 	c, err := loadConfig(env(m))
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +87,8 @@ func TestConfigErrors(t *testing.T) {
 		"no jwks":             {"AUTH_JWKS_URI": ""},
 		"bad jwks":            {"AUTH_JWKS_URI": "dex/keys"},
 		"no audience":         {"AUTH_ALLOWED_AUDIENCES": " , "},
-		"wildcard origin":     {"ALLOWED_ORIGINS": "*"},
-		"origin path":         {"ALLOWED_ORIGINS": "https://a.test/app"},
+		"wildcard origin":     {"CORS_ALLOWED_ORIGINS": "*"},
+		"origin path":         {"CORS_ALLOWED_ORIGINS": "https://a.test/app"},
 		"bad trusted proxies": {"TRUSTED_PROXIES": "not-an-ip"},
 		"bad port":            {"INTERNAL_PORT": "http"},
 		"bad timeout":         {"UPSTREAM_TIMEOUT": "0s"},

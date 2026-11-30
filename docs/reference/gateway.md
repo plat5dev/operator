@@ -71,7 +71,7 @@ The TCP peer, unless the peer is in `TRUSTED_PROXIES` (comma-separated addresses
 
 ## CORS
 
-`ALLOWED_ORIGINS` lists the origins whose browser clients may call. An `Origin` in the list is echoed with `Vary: Origin`, and its preflight is answered here: **204**, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent`) and `Access-Control-Max-Age: 600`. Responses expose `X-Request-ID`. Empty means no CORS headers. There is no wildcard, and credentials mode isn't used.
+`CORS_ALLOWED_ORIGINS` lists the origins whose browser clients may call. An `Origin` in the list is echoed with `Vary: Origin`, and its preflight is answered here: **204**, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent`) and `Access-Control-Max-Age: 600`. Responses expose `X-Request-ID`. Empty means no CORS headers. There is no wildcard, and credentials mode isn't used.
 
 ## Security headers
 

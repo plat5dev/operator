@@ -142,7 +142,7 @@ PATCH /internal/events/{request_id}
 
 ### Export
 
-Deployment-wide pull cursor feed of finalized operator audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET /internal/events`).
+Deployment-wide long-polled cursor feed of finalized operator audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET /internal/events`). Follows the same long-poll contract as Plat5's audit export feed (non-5xx polls stay off request logs).
 
 ```
 GET /internal/events?after=6&limit=100
@@ -151,7 +151,6 @@ GET /internal/events?after=6&limit=100
   "audit_events": [
     { "seq": "7", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
   ],
-  "cursor": "7",
   "has_more": false
 }
 ```
@@ -162,7 +161,7 @@ GET /internal/events?after=6&limit=100
 | `limit` | Optional. Default **100**, max **1000** (over-max clamped). Below 1 or non-integer → **422** |
 
 - Only finalized events (`responded`, `rejected`, `no_response`) are exported, ordered by finalization `seq`.
-- Each item carries all fields of the [event](#event) plus `"seq"` (decimal string).
-- `cursor` is the last returned `seq` (or `after`, or `"0"` when empty). Poll again immediately while `has_more` is `true`.
+- Each item carries all fields of the [event](#event) plus `"seq"` (decimal string). A **200** always has at least one event; use the last item's `seq` as the next `after`.
+- When nothing newer has finalized past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
 - An `after` past the sequence head (e.g., database reset/recreate) answers **409** `CURSOR_AHEAD` (`details: null`). Partition pruning does not reset the sequence head.
 - Unknown or repeated query params → **422**. Postgres unavailable → **503**.

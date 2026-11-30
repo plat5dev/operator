@@ -26,18 +26,24 @@ type store interface {
 	CreateIntent(ctx context.Context, in *Intent) (bool, error)
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (bool, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
-	Export(ctx context.Context, after int64, limit int) ([]*Event, int64, bool, error)
+	ExportHead(ctx context.Context) (int64, error)
+	Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error)
 }
 
 type Handler struct {
 	store store
+	head  *Head
+	wait  time.Duration
 	now   func() time.Time
 	log   *slog.Logger
 }
 
 func NewHandler(s store, log *slog.Logger) *Handler {
-	return &Handler{store: s, now: time.Now, log: log}
+	return &Handler{store: s, head: NewHead(), wait: LongPollWait, now: time.Now, log: log}
 }
+
+// Head returns the handler's export sequence tracker for background polling.
+func (h *Handler) Head() *Head { return h.head }
 
 // MountInternal registers the gateway's writes and the deployment-wide export
 // feed, on the internal port: only the deployment's network reaches it.
@@ -88,7 +94,8 @@ func (h *Handler) PatchOutcome(w http.ResponseWriter, r *http.Request) {
 		invalid(w, r, err)
 		return
 	}
-	if _, err := h.store.ApplyOutcome(r.Context(), requestID, out); err != nil {
+	applied, err := h.store.ApplyOutcome(r.Context(), requestID, out)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			apierr.NotFound(w, r)
 			return
@@ -96,6 +103,11 @@ func (h *Handler) PatchOutcome(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("apply audit outcome", "request_id", requestID, "err", err)
 		writeStoreErr(w, r, err)
 		return
+	}
+	if applied {
+		if seq, err := h.store.ExportHead(r.Context()); err == nil {
+			h.head.Advance(seq)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -112,7 +124,6 @@ type exportEventResponse struct {
 
 type exportResponse struct {
 	AuditEvents []exportEventResponse `json:"audit_events"`
-	Cursor      string                `json:"cursor"`
 	HasMore     bool                  `json:"has_more"`
 }
 
@@ -194,42 +205,61 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// Export is GET /internal/events: finalized operator audit events in commit
-// order for SIEM / WORM archival (docs/reference/api/operator-audit.md#export).
+// Export is GET /internal/events: deployment-wide finalized operator audit
+// events in commit order for SIEM / WORM archival (docs/reference/api/operator-audit.md#export).
+// Long-polls up to h.wait and answers 204 when no newer event commits.
 func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	after, limit, err := parseExportQuery(r.URL.RawQuery)
 	if err != nil {
 		invalid(w, r, err)
 		return
 	}
-	list, cursor, hasMore, err := h.store.Export(r.Context(), after, limit)
-	if errors.Is(err, ErrCursorAhead) {
-		apierr.CursorAhead(w, r)
-		return
-	}
-	if err != nil {
-		h.log.Error("export audit events", "request_id", apierr.RequestID(r.Context()), "err", err)
-		writeStoreErr(w, r, err)
-		return
-	}
-	resp := exportResponse{
-		AuditEvents: make([]exportEventResponse, 0, len(list)),
-		Cursor:      strconv.FormatInt(cursor, 10),
-		HasMore:     hasMore,
-	}
-	for _, e := range list {
-		seq := ""
-		if e.FinalizedSeq != nil {
-			seq = strconv.FormatInt(*e.FinalizedSeq, 10)
+	wait, cancel := context.WithTimeout(ctx, h.wait)
+	defer cancel()
+	for {
+		head, err := h.store.ExportHead(ctx)
+		if err != nil {
+			h.log.Error("read audit export head", "request_id", apierr.RequestID(ctx), "err", err)
+			writeStoreErr(w, r, err)
+			return
 		}
-		resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
-			Seq:           seq,
-			eventResponse: toResponse(e),
-		})
+		h.head.Sync(head)
+		if after > head {
+			apierr.CursorAhead(w, r)
+			return
+		}
+		list, hasMore, err := h.store.Export(ctx, after, limit)
+		if err != nil {
+			h.log.Error("export audit events", "request_id", apierr.RequestID(ctx), "err", err)
+			writeStoreErr(w, r, err)
+			return
+		}
+		if len(list) > 0 {
+			resp := exportResponse{
+				AuditEvents: make([]exportEventResponse, 0, len(list)),
+				HasMore:     hasMore,
+			}
+			for _, e := range list {
+				seq := ""
+				if e.FinalizedSeq != nil {
+					seq = strconv.FormatInt(*e.FinalizedSeq, 10)
+				}
+				resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
+					Seq:           seq,
+					eventResponse: toResponse(e),
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		if !h.head.WaitPast(wait, head) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func parseExportQuery(raw string) (int64, int, error) {

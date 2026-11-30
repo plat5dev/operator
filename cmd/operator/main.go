@@ -152,7 +152,7 @@ func run(log *slog.Logger) error {
 	}()
 
 	api := &http.Server{
-		Addr:              cfg.Addr,
+		Addr:              net.JoinHostPort("", cfg.Port),
 		Handler:           gw,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -164,7 +164,7 @@ func run(log *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	log.Info("starting", "addr", cfg.Addr, "internal_port", cfg.InternalPort, "services", registry.ServiceCount(),
+	log.Info("starting", "port", cfg.Port, "internal_port", cfg.InternalPort, "services", registry.ServiceCount(),
 		"issuer", cfg.Issuer, "identity", identityURL, "control_plane", fileCfg.ControlPlaneURL)
 	if authzClient != nil {
 		log.Info("authorizer: authzen", "url", fileCfg.Authorizer.URL)

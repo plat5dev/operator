@@ -25,8 +25,8 @@ type memStore struct {
 	outcomeErr   error
 	listErr      error
 	exportErr    error
+	exportHead   int64
 	exportEvents []*Event
-	exportCursor int64
 	exportMore   bool
 	exportAfter  int64
 	exportLimit  int
@@ -71,21 +71,25 @@ func (m *memStore) List(_ context.Context, f Filter) ([]*Event, bool, error) {
 	return out, false, m.listErr
 }
 
-func (m *memStore) Export(_ context.Context, after int64, limit int) ([]*Event, int64, bool, error) {
+func (m *memStore) ExportHead(_ context.Context) (int64, error) {
 	if m.exportErr != nil {
-		return nil, 0, false, m.exportErr
+		return 0, m.exportErr
+	}
+	return m.exportHead, nil
+}
+
+func (m *memStore) Export(_ context.Context, after int64, limit int) ([]*Event, bool, error) {
+	if m.exportErr != nil {
+		return nil, false, m.exportErr
 	}
 	m.exportAfter = after
 	m.exportLimit = limit
-	cursor := m.exportCursor
-	if cursor == 0 {
-		cursor = after
-	}
-	return m.exportEvents, cursor, m.exportMore, nil
+	return m.exportEvents, m.exportMore, nil
 }
 
 func mux(s store) http.Handler {
 	h := NewHandler(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.wait = 25 * time.Millisecond
 	h.now = func() time.Time { return now }
 	m := http.NewServeMux()
 	h.MountInternal(m)
@@ -262,8 +266,8 @@ func TestExport(t *testing.T) {
 			Outcome: OutcomeResponded,
 			Status:  &status,
 		}},
-		exportCursor: 7,
-		exportMore:   true,
+		exportHead: 7,
+		exportMore: true,
 	}
 	h := mux(s)
 
@@ -274,24 +278,35 @@ func TestExport(t *testing.T) {
 	if s.exportAfter != 6 || s.exportLimit != maxExportLimit {
 		t.Fatalf("parsed export: after=%d limit=%d", s.exportAfter, s.exportLimit)
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasCursor := raw["cursor"]; hasCursor {
+		t.Fatalf("export response must not carry top-level cursor: %s", w.Body)
+	}
 	var resp struct {
 		AuditEvents []map[string]any `json:"audit_events"`
-		Cursor      string           `json:"cursor"`
 		HasMore     bool             `json:"has_more"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Cursor != "7" || !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["seq"] != "7" {
+	if !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["seq"] != "7" {
 		t.Fatalf("export response: %s", w.Body)
 	}
 
-	// Cursor ahead -> 409 CURSOR_AHEAD.
-	s.exportErr = ErrCursorAhead
+	// Cursor ahead -> 409 CURSOR_AHEAD immediately.
 	if w := call(h, "GET", "/internal/events?after=99", ""); w.Code != 409 || code(t, w) != "CURSOR_AHEAD" {
 		t.Fatalf("cursor ahead: %d %s", w.Code, w.Body)
 	}
-	s.exportErr = nil
+
+	// Caught up (no events past after) -> long-polls and returns 204.
+	s.exportEvents = nil
+	s.exportMore = false
+	if w := call(h, "GET", "/internal/events?after=7", ""); w.Code != 204 {
+		t.Fatalf("caught up: want 204, got %d %s", w.Code, w.Body)
+	}
 
 	for name, q := range map[string]string{
 		"zero after":    "?after=0",

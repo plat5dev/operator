@@ -2,7 +2,7 @@
 
 The operator audit log: which operator called which service and path, on which nodes, as which member, with what reason, from where, and how the request ended. This gateway records every authenticated request (except `POST /access/routes`). The **operator-audit** service, in this repo, stores the events and serves them back through this gateway.
 
-Plat5 keeps an audit log per tree, a customer's record of its own members, and one per person for their own routes. This log is separate and in a different store. An operator request is never written into a tree's log, even when acting as a member, and customers don't read this one.
+Plat5 keeps an audit log per tree, a customer's record of its own members, and one per user for their own routes. This log is separate and in a different store. An operator request is never written into a tree's log, even when acting as a member, and customers don't read this one.
 
 ## The model
 

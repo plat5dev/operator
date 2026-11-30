@@ -8,7 +8,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 
 | Variable | Default | |
 |----------|---------|--|
-| `ADDR` | `:5004` | API listener |
+| `PORT` | `5004` | API listener |
 | `INTERNAL_PORT` | `8004` | `/health/live`, `/health/ready`, `/metrics`, `POST /reload` |
 | `CONFIG_FILE` | `operator.yml` (`/operator.yml` in the image) | [`reference/config.md`](config.md) |
 | `CONTROL_PLANE_URL` | | Optional override for `control_plane.url` in `CONFIG_FILE` |
@@ -19,7 +19,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `AUTH_OPERATOR_ID_CLAIM` | `sub` | [`reference/idp.md`](idp.md) |
 | `AUTH_OPERATOR_EMAIL_CLAIM` | `email` | [`reference/idp.md`](idp.md) |
 | `TRUSTED_PROXIES` | empty | Comma-separated IPs/CIDRs trusted for `X-Forwarded-For` ([client IP](gateway.md#client-ip)) |
-| `ALLOWED_ORIGINS` | empty | Comma-separated `scheme://host[:port]`. No wildcard ([CORS](gateway.md#cors)) |
+| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated `scheme://host[:port]`. No wildcard ([CORS](gateway.md#cors)) |
 | `UPSTREAM_TIMEOUT` | `30s` | Default duration until an upstream's response headers. Exceeded → **502** |
 | `AUDIT_ENABLED` | `true` | `false` turns audit off for the deployment. Any other value refuses boot ([audit](../concepts/audit.md#the-model)) |
 | `AUDIT_URL` | | Required unless audit is off. operator-audit's internal base URL, e.g. `http://operator-audit:8005`. A forgotten URL never turns audit off silently |
@@ -32,7 +32,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 
 | Variable | Default | |
 |----------|---------|--|
-| `ADDR` | `:5005` | Public listener: `GET /operator-audit-events` |
+| `PORT` | `5005` | Public listener: `GET /operator-audit-events` |
 | `INTERNAL_PORT` | `8005` | `/health/*`, `/metrics`, `/internal/events` (writes and export feed) |
 | `DATABASE_URL` | | Required. The owner role for `migrate` and `prune`, the writer for `serve` |
 | `WRITER_ROLE` | | Required by `migrate`. The role it grants the writer's rights |

@@ -8,7 +8,7 @@ import (
 
 // config is operator-audit's environment. Contract: docs/reference/env.md#operator-audit.
 type config struct {
-	Addr         string
+	Port         string
 	InternalPort string
 	DatabaseURL  string
 	WriterRole   string
@@ -23,7 +23,7 @@ func loadConfig(cmd string, getenv func(string) string) (config, error) {
 		return def
 	}
 	c := config{
-		Addr:         get("ADDR", ":5005"),
+		Port:         get("PORT", "5005"),
 		InternalPort: get("INTERNAL_PORT", "8005"),
 		DatabaseURL:  get("DATABASE_URL", ""),
 		WriterRole:   get("WRITER_ROLE", ""),
@@ -34,6 +34,9 @@ func loadConfig(cmd string, getenv func(string) string) (config, error) {
 	}
 	switch cmd {
 	case "serve":
+		if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
+			errs = append(errs, errors.New("PORT must be a port number"))
+		}
 		if p, err := strconv.Atoi(c.InternalPort); err != nil || p < 1 || p > 65535 {
 			errs = append(errs, errors.New("INTERNAL_PORT must be a port number"))
 		}

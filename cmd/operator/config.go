@@ -15,7 +15,7 @@ import (
 
 // config is the gateway's environment. Contract: docs/reference/env.md.
 type config struct {
-	Addr            string
+	Port            string
 	InternalPort    string
 	ConfigFile      string
 	ControlPlaneURL string
@@ -53,7 +53,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return def
 	}
 	c := config{
-		Addr:            get("ADDR", ":5004"),
+		Port:            get("PORT", "5004"),
 		InternalPort:    get("INTERNAL_PORT", "8004"),
 		ConfigFile:      get("CONFIG_FILE", "operator.yml"),
 		ControlPlaneURL: strings.TrimRight(get("CONTROL_PLANE_URL", ""), "/"),
@@ -76,6 +76,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	if len(c.Audiences) == 0 {
 		errs = append(errs, errors.New("AUTH_ALLOWED_AUDIENCES is required"))
 	}
+	if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
+		errs = append(errs, errors.New("PORT must be a port number"))
+	}
 	if p, err := strconv.Atoi(c.InternalPort); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, errors.New("INTERNAL_PORT must be a port number"))
 	}
@@ -84,7 +87,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, errors.New("UPSTREAM_TIMEOUT must be a positive duration such as 30s"))
 	}
 	c.UpstreamTimeout = timeout
-	for _, o := range list(getenv("ALLOWED_ORIGINS")) {
+	for _, o := range list(getenv("CORS_ALLOWED_ORIGINS")) {
 		origin, err := parseOrigin(o)
 		if err != nil {
 			errs = append(errs, err)
@@ -146,7 +149,7 @@ func parseOrigin(s string) (string, error) {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil || strings.Contains(u.Host, "*") {
-		return "", fmt.Errorf("ALLOWED_ORIGINS: %q is not scheme://host[:port]", s)
+		return "", fmt.Errorf("CORS_ALLOWED_ORIGINS: %q is not scheme://host[:port]", s)
 	}
 	return strings.ToLower(u.Scheme + "://" + u.Host), nil
 }
