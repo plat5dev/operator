@@ -44,7 +44,7 @@ JWKS is fetched at boot and retried with backoff until it succeeds. Until then `
 
 ## Local development
 
-Compose runs [Plat5 Auth](https://github.com/plat5dev/auth) as the operator IdP: its own issuer and database, never the customer one. Dev mode seeds `operator@example.com` / `password` for the browser, and scripts mint a token with `POST /dev/token`. Both are local development only. Plat5 Auth puts its ids under `properties`, so compose sets `AUTH_OPERATOR_ID_CLAIM=properties.user_id` and `AUTH_OPERATOR_EMAIL_CLAIM=properties.email` (the issuer sets `AUTH_TOKEN_EMAIL=true`). See [`compose/README.md`](../../compose/README.md).
+Compose runs [Plat5 Auth](https://github.com/plat5dev/auth) as the operator IdP: its own issuer and database, never the customer one. Dev mode seeds `operator@example.com` / `password` for the browser, and scripts mint a token with `POST /dev/token`. Both are local development only. Plat5 Auth emits standard `sub` and top-level `email` claims (when `AUTH_TOKEN_EMAIL=true`), matching the operator defaults `AUTH_OPERATOR_ID_CLAIM=sub` and `AUTH_OPERATOR_EMAIL_CLAIM=email`. See [`compose/README.md`](../../compose/README.md).
 
 ## Switching IdPs
 
