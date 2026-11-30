@@ -12,11 +12,17 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/plat5dev/operator/internal/apierr"
 	"github.com/plat5dev/operator/internal/audit"
@@ -74,6 +80,10 @@ type authzHolder struct {
 	authz Authorizer
 }
 
+type identityHolder struct {
+	identity Identity
+}
+
 type Gateway struct {
 	registry        *routes.Registry
 	proxy           *httputil.ReverseProxy
@@ -81,13 +91,15 @@ type Gateway struct {
 	transportMu     sync.RWMutex
 	transports      map[time.Duration]http.RoundTripper
 	auth            Authenticator
-	identity        Identity
+	identity        atomic.Pointer[identityHolder]
 	authorizer      atomic.Pointer[authzHolder]
 	audit           AuditWriter
 	signer          *Signer
 	origins         map[string]bool
 	trustedProxies  []netip.Prefix
 	unauthenticated *metrics.Counter
+	httpRequests    *metrics.Counter
+	httpDuration    *metrics.Histogram
 	log             *slog.Logger
 }
 
@@ -131,15 +143,19 @@ func New(cfg Config) *Gateway {
 		defaultTimeout: timeout,
 		transports:     map[time.Duration]http.RoundTripper{},
 		auth:           cfg.Auth,
-		identity:       cfg.Identity,
 		audit:          cfg.Audit,
 		signer:         cfg.Signer,
 		origins:        map[string]bool{},
 		trustedProxies: cfg.TrustedProxies,
 		unauthenticated: reg.Counter("operator_unauthenticated_total",
 			"Requests answered 401, by reason. They are not audit events.", "reason"),
+		httpRequests: reg.Counter("http_requests_total",
+			"Total HTTP requests served by the operator gateway.", "method", "route", "status"),
+		httpDuration: reg.Histogram("http_request_duration_seconds",
+			"HTTP request latency on the operator gateway.", metrics.HTTPBuckets, "method", "route"),
 		log: cfg.Log,
 	}
+	g.SetIdentity(cfg.Identity)
 	g.SetAuthorizer(cfg.Authorizer)
 	g.transports[timeout] = httpx.NewTransport(timeout)
 	g.proxy = g.newProxy()
@@ -160,6 +176,18 @@ func (g *Gateway) SetAuthorizer(a Authorizer) {
 func (g *Gateway) currentAuthorizer() Authorizer {
 	if h := g.authorizer.Load(); h != nil {
 		return h.authz
+	}
+	return nil
+}
+
+// SetIdentity atomically swaps the active Plat5 identity client (nil = unconfigured).
+func (g *Gateway) SetIdentity(id Identity) {
+	g.identity.Store(&identityHolder{identity: id})
+}
+
+func (g *Gateway) currentIdentity() Identity {
+	if h := g.identity.Load(); h != nil {
+		return h.identity
 	}
 	return nil
 }
@@ -228,6 +256,7 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 			}
 			reqID := apierr.RequestID(pr.In.Context())
 			h.Set("X-Request-ID", reqID)
+			otel.GetTextMapPropagator().Inject(pr.In.Context(), propagation.HeaderCarrier(h))
 			h.Set(operatorHeader, f.operatorID)
 			for _, n := range f.chain {
 				h.Set(kindHeader(n.Kind), n.ID)
@@ -312,15 +341,16 @@ func (g *Gateway) resolve(ctx context.Context, id string, res *routes.Resolution
 	if res == nil || res.NodeID == "" {
 		return out
 	}
-	if g.identity == nil {
+	ident := g.currentIdentity()
+	if ident == nil {
 		out.err = identity.ErrUnavailable
 		return out
 	}
-	out.chain, out.err = g.identity.Chain(ctx, res.NodeID, id)
+	out.chain, out.err = ident.Chain(ctx, res.NodeID, id)
 	if out.err != nil || member == "" {
 		return out
 	}
-	out.memberType, out.err = g.identity.Member(ctx, out.chain[0].ID, member, id)
+	out.memberType, out.err = ident.Member(ctx, out.chain[0].ID, member, id)
 	return out
 }
 
@@ -369,7 +399,12 @@ func validReason(v string) bool {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := httpx.NewRequestID()
-	r = r.WithContext(apierr.WithRequestID(r.Context(), id))
+	parentCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	ctx, span := otel.Tracer("operator").Start(parentCtx, r.Method,
+		trace.WithSpanKind(trace.SpanKindServer),
+		trace.WithAttributes(attribute.String("http.request.method", r.Method)),
+	)
+	r = r.WithContext(apierr.WithRequestID(ctx, id))
 	rec := &httpx.Recorder{ResponseWriter: w}
 	w = rec
 
@@ -407,7 +442,22 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if state != nil {
 			g.audit.SendOutcome(id, audit.OutcomeFor(state, rec.Status, rec.Bytes))
 		}
-		g.logRequest(r, id, op, match, asMember, reason, res, rec.Status, time.Since(start))
+		routeLabel := "unmatched"
+		if r.URL.EscapedPath() == "/access/routes" {
+			routeLabel = "/access/routes"
+		} else if match != nil && match.Route != "" {
+			routeLabel = "/services/" + match.Service + match.Route
+		}
+		dur := time.Since(start)
+		g.httpRequests.Inc(r.Method, routeLabel, strconv.Itoa(rec.Status))
+		g.httpDuration.Observe(dur.Seconds(), r.Method, routeLabel)
+		span.SetName(r.Method + " " + routeLabel)
+		span.SetAttributes(
+			attribute.String("http.route", routeLabel),
+			attribute.Int("http.response.status_code", rec.Status),
+		)
+		span.End()
+		g.logRequest(r, id, op, match, asMember, reason, res, rec.Status, dur)
 		if rv == http.ErrAbortHandler {
 			panic(rv)
 		}
@@ -474,7 +524,51 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	res = g.resolve(r.Context(), id, match, resolveMember)
 
-	// 6. Nothing past authentication answers until the audit intent is written.
+	// 6-7. Immediate pre-forward rejections write a single finalized audit event
+	// synchronously (no pending -> PATCH round trip). Requests that proceed to
+	// AuthZEN and upstream forwarding write a pending intent first and PATCH outcome after.
+	var rejectStatus int
+	var rejectWrite func()
+	switch {
+	case pathErr != nil:
+		rejectStatus = http.StatusBadRequest
+		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+	case match == nil:
+		rejectStatus = http.StatusNotFound
+		rejectWrite = func() { apierr.NotFound(w, r) }
+	case asMemberErr != nil, reasonErr != nil:
+		rejectStatus = http.StatusBadRequest
+		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+	case errors.Is(res.err, identity.ErrNotFound):
+		rejectStatus = http.StatusNotFound
+		rejectWrite = func() { apierr.NotFoundResource(w, r, "node", match.NodeID) }
+	case errors.Is(res.err, identity.ErrNotActive):
+		rejectStatus = http.StatusBadRequest
+		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+	case res.err != nil:
+		rejectStatus = http.StatusServiceUnavailable
+		rejectWrite = func() {
+			g.log.ErrorContext(r.Context(), "identity unavailable", "request_id", id, "err", res.err)
+			apierr.Unavailable(w, r)
+		}
+	}
+	if rejectWrite != nil {
+		if g.audit != nil {
+			in := intent(r, id, start, ip, op, match, asMember, reason, res)
+			in.Outcome = audit.Rejected
+			in.Status = &rejectStatus
+			zero := int64(0)
+			in.ResponseBytes = &zero
+			if err := g.audit.WriteIntent(r.Context(), in); err != nil {
+				apierr.Unavailable(w, r)
+				return
+			}
+		}
+		rejectWrite()
+		return
+	}
+
+	// Nothing past authentication forwards until the audit intent is written.
 	if g.audit != nil {
 		in := intent(r, id, start, ip, op, match, asMember, reason, res)
 		state = &audit.State{OccurredAt: in.OccurredAt}
@@ -483,29 +577,6 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			apierr.Unavailable(w, r)
 			return
 		}
-	}
-
-	// 7. Answer what can't be forwarded.
-	switch {
-	case pathErr != nil:
-		apierr.InvalidRequest(w, r)
-		return
-	case match == nil:
-		apierr.NotFound(w, r)
-		return
-	case asMemberErr != nil, reasonErr != nil:
-		apierr.InvalidRequest(w, r)
-		return
-	case errors.Is(res.err, identity.ErrNotFound):
-		apierr.NotFoundResource(w, r, "node", match.NodeID)
-		return
-	case errors.Is(res.err, identity.ErrNotActive):
-		apierr.InvalidRequest(w, r)
-		return
-	case res.err != nil:
-		g.log.Error("identity unavailable", "request_id", id, "err", res.err)
-		apierr.Unavailable(w, r)
-		return
 	}
 
 	// 8. Authorize live via AuthZEN (fail closed, no cache).
@@ -589,7 +660,6 @@ func buildAuthZENResource(m *routes.Resolution, chain []identity.Node) authorize
 		leaf := chain[len(chain)-1]
 		nodes := make([]map[string]string, len(chain))
 		props := map[string]any{
-			"service": m.Service,
 			"root_id": chain[0].ID,
 		}
 		for i, n := range chain {
@@ -597,39 +667,33 @@ func buildAuthZENResource(m *routes.Resolution, chain []identity.Node) authorize
 			props[n.Kind+"_id"] = n.ID
 		}
 		props["nodes"] = nodes
-		if len(m.Params) > 0 {
-			props["params"] = m.Params
-		}
 		if len(m.Permissions) > 0 {
 			props["plat5_permissions"] = m.Permissions
 		}
 		return authorizer.Resource{Type: leaf.Kind, ID: leaf.ID, Properties: props}
 	}
-	props := map[string]any{
-		"service": m.Service,
-		"path":    m.UpstreamPath,
-	}
-	if m.Route != "" {
-		props["route"] = m.Route
-	}
-	if len(m.Params) > 0 {
-		props["params"] = m.Params
-	}
+	var props map[string]any
 	if len(m.Permissions) > 0 {
-		props["plat5_permissions"] = m.Permissions
+		props = map[string]any{
+			"plat5_permissions": m.Permissions,
+		}
 	}
 	return authorizer.Resource{Type: "service", ID: m.Service, Properties: props}
 }
 
 func buildAuthZENRequest(op *auth.Operator, m *routes.Resolution, method string, res resolved, asMember, reason, ip, reqID string) authorizer.Request {
+	reqCtx := map[string]any{
+		"client_ip":  ip,
+		"request_id": reqID,
+	}
+	if len(m.Params) > 0 {
+		reqCtx["params"] = m.Params
+	}
 	return authorizer.Request{
 		Subject:  buildAuthZENSubject(op),
 		Action:   buildAuthZENAction(method, m, asMember, res.memberType, reason),
 		Resource: buildAuthZENResource(m, res.found()),
-		Context: map[string]any{
-			"client_ip":  ip,
-			"request_id": reqID,
-		},
+		Context:  reqCtx,
 	}
 }
 
@@ -725,5 +789,5 @@ func (g *Gateway) logRequest(r *http.Request, id string, op *auth.Operator, m *r
 			attrs = append(attrs, "member_id", member)
 		}
 	}
-	g.log.Info("request", attrs...)
+	g.log.InfoContext(r.Context(), "request", attrs...)
 }

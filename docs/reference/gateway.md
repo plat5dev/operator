@@ -26,9 +26,9 @@ When `authorizer.mode` is `authzen` (default), every valid service request calls
 - **Subject:** `{ "type": "operator", "id": "<operator_id>", "properties": { "issuer": "…", "email"?: "…", "client_id"?: "…", "claims"?: { … } } }`.
 - **Action:** `{ "name": "<METHOD>", "properties": { "service": "…", "method": "…", "path": "<upstream_path>", "route"?: "<template>", "acting_as"?: "<member_id>", "acting_as_type"?: "user"|"service_account", "reason"?: "…" } }`.
 - **Resource:**
-  - When a node chain was resolved: `{ "type": "<leaf_kind>", "id": "<leaf_id>", "properties": { "service": "…", "root_id": "…", "<kind>_id": "…", "nodes": […], "params"?: {…}, "plat5_permissions"?: […] } }`.
-  - When unscoped: `{ "type": "service", "id": "<service>", "properties": { "service": "…", "path": "<upstream_path>", "route"?: "<template>", "params"?: {…} } }`.
-- **Context:** `{ "client_ip": "…", "request_id": "…" }`.
+  - When a node chain was resolved: `{ "type": "<leaf_kind>", "id": "<leaf_id>", "properties": { "root_id": "…", "<kind>_id": "…", "nodes": […], "plat5_permissions"?: […] } }`.
+  - When unscoped: `{ "type": "service", "id": "<service>", "properties": { "plat5_permissions"?: […] } }`.
+- **Context:** `{ "client_ip": "…", "request_id": "…", "params"?: {…} }`.
 
 `decision: true` forwards; `decision: false` answers **403** `FORBIDDEN` (passing a string `context.reason` from the PDP into `error.details.reason` and recording `{ "policy_reason": "…" }` in the audit outcome). Transport errors, timeouts, redirects, non-2xx responses, or invalid JSON answer **503** `SERVICE_UNAVAILABLE`.
 

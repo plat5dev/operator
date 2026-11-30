@@ -69,9 +69,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 	var errs []error
 	if c.Issuer == "" {
 		errs = append(errs, errors.New("AUTH_ISSUER is required"))
+	} else if c.JWKSURI == "" {
+		if u, err := url.Parse(c.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("AUTH_ISSUER must be an http or https URL when AUTH_JWKS_URI is unset"))
+		}
 	}
-	if u, err := url.Parse(c.JWKSURI); c.JWKSURI == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		errs = append(errs, errors.New("AUTH_JWKS_URI must be an http or https URL"))
+	if c.JWKSURI != "" {
+		if u, err := url.Parse(c.JWKSURI); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, errors.New("AUTH_JWKS_URI must be an http or https URL"))
+		}
 	}
 	if len(c.Audiences) == 0 {
 		errs = append(errs, errors.New("AUTH_ALLOWED_AUDIENCES is required"))

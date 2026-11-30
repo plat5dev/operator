@@ -1,67 +1,62 @@
-// Package metrics serves counters, gauges, and histograms in Prometheus text format.
-// This repo reports a handful of series (docs/reference/gateway.md#metrics), not enough to need a client library.
+// Package metrics serves Prometheus metrics on /metrics and bridges them to OpenTelemetry OTLP.
 package metrics
 
 import (
-	"bufio"
 	"fmt"
-	"math"
 	"net/http"
-	"sort"
-	"strconv"
-	"strings"
-	"sync"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	dto "github.com/prometheus/client_model/go"
 )
 
-// Registry is the set of metrics one process serves on /metrics.
+// Registry is the set of Prometheus metrics one process serves on /metrics.
 type Registry struct {
-	mu      sync.Mutex
-	metrics []metric
+	prom    *prometheus.Registry
+	handler http.Handler
 }
 
-type metric interface {
-	write(w *bufio.Writer)
-}
-
-func NewRegistry() *Registry { return &Registry{} }
-
-func (r *Registry) add(m metric) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.metrics = append(r.metrics, m)
-}
-
-// ServeHTTP writes every metric in registration order.
-func (r *Registry) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	bw := bufio.NewWriter(w)
-	r.mu.Lock()
-	ms := append([]metric(nil), r.metrics...)
-	r.mu.Unlock()
-	for _, m := range ms {
-		m.write(bw)
+// NewRegistry builds an isolated Prometheus registry.
+func NewRegistry() *Registry {
+	p := prometheus.NewRegistry()
+	return &Registry{
+		prom:    p,
+		handler: promhttp.HandlerFor(p, promhttp.HandlerOpts{}),
 	}
-	_ = bw.Flush()
+}
+
+// RegisterProcessCollectors registers standard Go runtime and process metrics.
+func (r *Registry) RegisterProcessCollectors() {
+	r.prom.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+}
+
+// Gatherer exposes the underlying Prometheus gatherer for OTLP metric bridging.
+func (r *Registry) Gatherer() prometheus.Gatherer { return r.prom }
+
+// ServeHTTP serves Prometheus text exposition format.
+func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.handler.ServeHTTP(w, req)
 }
 
 // Counter is a monotonically increasing value per label set.
 type Counter struct {
-	name, help string
-	labels     []string
-	mu         sync.Mutex
-	values     map[string]*counterSeries
-}
-
-type counterSeries struct {
+	name   string
 	labels []string
-	v      float64
+	vec    *prometheus.CounterVec
 }
 
 // Counter registers a counter with these label names.
 func (r *Registry) Counter(name, help string, labels ...string) *Counter {
-	c := &Counter{name: name, help: help, labels: labels, values: map[string]*counterSeries{}}
-	r.add(c)
-	return c
+	vec := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: name,
+		Help: help,
+	}, labels)
+	r.prom.MustRegister(vec)
+	return &Counter{name: name, labels: labels, vec: vec}
 }
 
 func (c *Counter) Inc(values ...string) { c.Add(1, values...) }
@@ -71,184 +66,64 @@ func (c *Counter) Add(v float64, values ...string) {
 	if len(values) != len(c.labels) {
 		panic(fmt.Sprintf("metrics: %s takes %d labels, got %d", c.name, len(c.labels), len(values)))
 	}
-	key := strings.Join(values, "\xff")
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := c.values[key]
-	if s == nil {
-		s = &counterSeries{labels: append([]string(nil), values...)}
-		c.values[key] = s
-	}
-	s.v += v
+	c.vec.WithLabelValues(values...).Add(v)
 }
 
 // Value is the current value for a label set. For tests.
 func (c *Counter) Value(values ...string) float64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s := c.values[strings.Join(values, "\xff")]; s != nil {
-		return s.v
+	if len(values) != len(c.labels) {
+		return 0
 	}
-	return 0
-}
-
-func (c *Counter) write(w *bufio.Writer) {
-	header(w, c.name, c.help, "counter")
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, key := range sortedKeys(c.values) {
-		s := c.values[key]
-		sample(w, c.name, c.labels, s.labels, nil, s.v)
+	var m dto.Metric
+	if err := c.vec.WithLabelValues(values...).Write(&m); err != nil || m.Counter == nil {
+		return 0
 	}
+	return m.Counter.GetValue()
 }
 
 // Gauge is a value that goes up and down.
 type Gauge struct {
-	name, help string
-	mu         sync.Mutex
-	v          float64
-	f          func() float64
+	g prometheus.Gauge
 }
 
 // Gauge registers a gauge set with Set.
 func (r *Registry) Gauge(name, help string) *Gauge {
-	g := &Gauge{name: name, help: help}
-	r.add(g)
-	return g
+	g := prometheus.NewGauge(prometheus.GaugeOpts{Name: name, Help: help})
+	r.prom.MustRegister(g)
+	return &Gauge{g: g}
 }
 
 // GaugeFunc registers a gauge read from f at each scrape.
 func (r *Registry) GaugeFunc(name, help string, f func() float64) {
-	r.add(&Gauge{name: name, help: help, f: f})
+	r.prom.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, f))
 }
 
-func (g *Gauge) Set(v float64) {
-	g.mu.Lock()
-	g.v = v
-	g.mu.Unlock()
-}
-
-func (g *Gauge) write(w *bufio.Writer) {
-	header(w, g.name, g.help, "gauge")
-	v := 0.0
-	if g.f != nil {
-		v = g.f()
-	} else {
-		g.mu.Lock()
-		v = g.v
-		g.mu.Unlock()
-	}
-	sample(w, g.name, nil, nil, nil, v)
-}
+func (g *Gauge) Set(v float64) { g.g.Set(v) }
 
 // Histogram counts observations into cumulative buckets per label set.
 type Histogram struct {
-	name, help string
-	labels     []string
-	buckets    []float64
-	mu         sync.Mutex
-	values     map[string]*histogramSeries
-}
-
-type histogramSeries struct {
+	name   string
 	labels []string
-	counts []uint64
-	sum    float64
-	count  uint64
+	vec    *prometheus.HistogramVec
 }
 
 // Histogram registers a histogram. buckets are upper bounds in increasing order; +Inf is implied.
 func (r *Registry) Histogram(name, help string, buckets []float64, labels ...string) *Histogram {
-	h := &Histogram{name: name, help: help, labels: labels, buckets: buckets, values: map[string]*histogramSeries{}}
-	r.add(h)
-	return h
+	vec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    name,
+		Help:    help,
+		Buckets: buckets,
+	}, labels)
+	r.prom.MustRegister(vec)
+	return &Histogram{name: name, labels: labels, vec: vec}
 }
 
 func (h *Histogram) Observe(v float64, values ...string) {
 	if len(values) != len(h.labels) {
 		panic(fmt.Sprintf("metrics: %s takes %d labels, got %d", h.name, len(h.labels), len(values)))
 	}
-	key := strings.Join(values, "\xff")
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	s := h.values[key]
-	if s == nil {
-		s = &histogramSeries{labels: append([]string(nil), values...), counts: make([]uint64, len(h.buckets))}
-		h.values[key] = s
-	}
-	for i, b := range h.buckets {
-		if v <= b {
-			s.counts[i]++
-		}
-	}
-	s.sum += v
-	s.count++
+	h.vec.WithLabelValues(values...).Observe(v)
 }
 
-func (h *Histogram) write(w *bufio.Writer) {
-	header(w, h.name, h.help, "histogram")
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, key := range sortedKeys(h.values) {
-		s := h.values[key]
-		for i, b := range h.buckets {
-			sample(w, h.name+"_bucket", h.labels, s.labels, []string{"le", formatFloat(b)}, float64(s.counts[i]))
-		}
-		sample(w, h.name+"_bucket", h.labels, s.labels, []string{"le", "+Inf"}, float64(s.count))
-		sample(w, h.name+"_sum", h.labels, s.labels, nil, s.sum)
-		sample(w, h.name+"_count", h.labels, s.labels, nil, float64(s.count))
-	}
-}
-
-func header(w *bufio.Writer, name, help, typ string) {
-	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, strings.NewReplacer(`\`, `\\`, "\n", `\n`).Replace(help), name, typ)
-}
-
-// sample writes one line. extra is one more name/value pair, such as le.
-func sample(w *bufio.Writer, name string, names, values, extra []string, v float64) {
-	w.WriteString(name)
-	if len(names) > 0 || len(extra) > 0 {
-		w.WriteByte('{')
-		for i, n := range names {
-			if i > 0 {
-				w.WriteByte(',')
-			}
-			fmt.Fprintf(w, `%s="%s"`, n, escape(values[i]))
-		}
-		if len(extra) > 0 {
-			if len(names) > 0 {
-				w.WriteByte(',')
-			}
-			fmt.Fprintf(w, `%s="%s"`, extra[0], escape(extra[1]))
-		}
-		w.WriteByte('}')
-	}
-	w.WriteByte(' ')
-	w.WriteString(formatFloat(v))
-	w.WriteByte('\n')
-}
-
-var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
-
-func escape(s string) string { return labelEscaper.Replace(s) }
-
-func formatFloat(v float64) string {
-	switch {
-	case math.IsInf(v, 1):
-		return "+Inf"
-	case math.IsInf(v, -1):
-		return "-Inf"
-	case math.IsNaN(v):
-		return "NaN"
-	}
-	return strconv.FormatFloat(v, 'g', -1, 64)
-}
-
-func sortedKeys[T any](m map[string]T) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
+// HTTPBuckets are the standard Plat5 HTTP request duration histogram buckets.
+var HTTPBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10}

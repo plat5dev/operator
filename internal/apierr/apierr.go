@@ -112,3 +112,8 @@ func Validation(w http.ResponseWriter, r *http.Request, paths ...string) {
 	}
 	write(w, r, http.StatusUnprocessableEntity, "invalid_request_error", "VALIDATION_ERROR", validationMessage, map[string]any{"fields": fields})
 }
+
+// ValidationMessage is 422 VALIDATION_ERROR with a specific message (e.g. config reload errors).
+func ValidationMessage(w http.ResponseWriter, r *http.Request, message string) {
+	write(w, r, http.StatusUnprocessableEntity, "invalid_request_error", "VALIDATION_ERROR", message, nil)
+}

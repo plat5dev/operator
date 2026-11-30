@@ -26,24 +26,24 @@ func TestExposition(t *testing.T) {
 	if !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain; version=0.0.4") {
 		t.Fatalf("content type %q", w.Header().Get("Content-Type"))
 	}
-	want := `# HELP writes_total Writes by result.
-# TYPE writes_total counter
-writes_total{write="intent",result="failed"} 0
-writes_total{write="intent",result="ok"} 2
-writes_total{write="outcome",result="a\"b\\c"} 1
-# HELP queue Waiting.
-# TYPE queue gauge
-queue 3
-# HELP stale Stale.
-# TYPE stale gauge
-stale 1.5
-# HELP duration_seconds Duration.
+	want := `# HELP duration_seconds Duration.
 # TYPE duration_seconds histogram
 duration_seconds_bucket{result="ok",le="0.1"} 1
 duration_seconds_bucket{result="ok",le="1"} 2
 duration_seconds_bucket{result="ok",le="+Inf"} 3
 duration_seconds_sum{result="ok"} 4.5625
 duration_seconds_count{result="ok"} 3
+# HELP queue Waiting.
+# TYPE queue gauge
+queue 3
+# HELP stale Stale.
+# TYPE stale gauge
+stale 1.5
+# HELP writes_total Writes by result.
+# TYPE writes_total counter
+writes_total{result="a\"b\\c",write="outcome"} 1
+writes_total{result="failed",write="intent"} 0
+writes_total{result="ok",write="intent"} 2
 `
 	if got := w.Body.String(); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)

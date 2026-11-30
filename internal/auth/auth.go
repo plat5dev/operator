@@ -38,7 +38,8 @@ const (
 var algorithms = []jose.SignatureAlgorithm{
 	jose.RS256, jose.RS384, jose.RS512,
 	jose.ES256, jose.ES384,
-	jose.PS256,
+	jose.PS256, jose.PS384, jose.PS512,
+	jose.EdDSA,
 }
 
 type Config struct {
@@ -153,7 +154,15 @@ func (v *Verifier) refresh(ctx context.Context) error {
 }
 
 func (v *Verifier) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKSURI, nil)
+	jwksURI := v.cfg.JWKSURI
+	if jwksURI == "" {
+		var err error
+		jwksURI, err = v.discoverJWKSURI(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +201,49 @@ func (v *Verifier) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error
 		return nil, errors.New("jwks: no usable signing keys")
 	}
 	return keys, nil
+}
+
+// discoverJWKSURI resolves jwks_uri via OIDC Discovery, falling back to RFC 8414
+// OAuth Authorization Server Metadata (matching Plat5 gateway).
+func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
+	base := strings.TrimRight(v.cfg.Issuer, "/")
+	endpoints := []string{
+		base + "/.well-known/openid-configuration",
+		base + "/.well-known/oauth-authorization-server",
+	}
+	var lastErr error
+	for _, ep := range endpoints {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		res, err := v.cfg.Client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		var doc struct {
+			JWKSURI string `json:"jwks_uri"`
+		}
+		status := res.StatusCode
+		if status == http.StatusOK {
+			err = json.NewDecoder(io.LimitReader(res.Body, maxJWKSBytes)).Decode(&doc)
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			err = fmt.Errorf("status %d", status)
+		}
+		_ = res.Body.Close()
+		if err == nil && strings.TrimSpace(doc.JWKSURI) != "" {
+			return strings.TrimSpace(doc.JWKSURI), nil
+		}
+		if err != nil {
+			lastErr = fmt.Errorf("discover %s: %w", ep, err)
+		} else {
+			lastErr = fmt.Errorf("discover %s: missing jwks_uri", ep)
+		}
+	}
+	return "", fmt.Errorf("jwks discovery failed: %w", lastErr)
 }
 
 func (v *Verifier) lookup(kid string) (jose.JSONWebKey, bool) {

@@ -163,7 +163,13 @@ func TestAuditRejected(t *testing.T) {
 			if w.Code != c.status {
 				t.Fatalf("status %d", w.Code)
 			}
-			in, out := rec.only(t, w)
+			if rec.count() != 1 || len(rec.outcomes) != 0 {
+				t.Fatalf("expected 1 single-write finalized intent and 0 PATCH outcomes, got %d intents, %d outcomes", rec.count(), len(rec.outcomes))
+			}
+			in := rec.intents[0]
+			if in.RequestID != w.Header().Get("X-Request-ID") {
+				t.Fatalf("intent request_id %q != header %q", in.RequestID, w.Header().Get("X-Request-ID"))
+			}
 			if c.wantPath != "" {
 				if in.Route != nil || in.Service != nil || in.Path == nil || *in.Path != c.wantPath || len(in.Params) != 0 {
 					t.Fatalf("intent route %v service %v path %v params %v", in.Route, in.Service, in.Path, in.Params)
@@ -174,8 +180,8 @@ func TestAuditRejected(t *testing.T) {
 			if len(in.Nodes) != c.nodes || (c.nodes == 0) != (in.RootID == nil) || (in.ActingAs != nil) != c.actingAs {
 				t.Fatalf("intent nodes %v root %v acting_as %v", in.Nodes, in.RootID, in.ActingAs)
 			}
-			if out.Outcome != audit.Rejected || *out.Status != c.status || out.Details != nil {
-				t.Fatalf("outcome %+v", out)
+			if in.Outcome != audit.Rejected || in.Status == nil || *in.Status != c.status || in.Details != nil {
+				t.Fatalf("finalized intent outcome=%q status=%v details=%s", in.Outcome, in.Status, string(in.Details))
 			}
 			if up.seen() != nil {
 				t.Fatal("a rejected request reached the upstream")
@@ -222,9 +228,11 @@ func TestAuditIntentNotWritten(t *testing.T) {
 		if w.Code != 503 || decode(t, w).Error.Code != "SERVICE_UNAVAILABLE" {
 			t.Fatalf("%s: status %d", path, w.Code)
 		}
-		out := rec.outcomes[w.Header().Get("X-Request-ID")]
-		if out.Outcome != audit.Rejected || *out.Status != 503 {
-			t.Fatalf("%s: outcome %+v", path, out)
+		if path == "/services/identity/nodes" {
+			out := rec.outcomes[w.Header().Get("X-Request-ID")]
+			if out.Outcome != audit.Rejected || *out.Status != 503 {
+				t.Fatalf("%s: outcome %+v", path, out)
+			}
 		}
 	}
 	if up.seen() != nil {

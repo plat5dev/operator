@@ -28,6 +28,7 @@ type (
 )
 
 // Intent is what the gateway knows before it answers or forwards.
+// Optional Outcome fields allow a single-write final event (e.g. immediate rejection).
 type Intent struct {
 	RequestID  string
 	OccurredAt time.Time
@@ -45,11 +46,19 @@ type Intent struct {
 	Path      *string
 	IP        string
 	UserAgent *string
+
+	// Optional final outcome written atomically with the intent (empty = pending).
+	Outcome       string
+	Status        *int
+	ResponseBytes *int64
+	Details       json.RawMessage
+	CreatedID     *string
 }
 
 // Outcome is how the request ended. Status is nil when the client was gone before an
-// answer, never on responded. Details and CreatedID are nil for null, and only set on
-// responded. OccurredAt is optional; when set, ApplyOutcome prunes to that partition.
+// answer, never on responded. Details is set on responded or rejected (e.g. policy_reason);
+// CreatedID is only set on responded. OccurredAt is optional; when set, ApplyOutcome
+// prunes to that partition.
 type Outcome struct {
 	OccurredAt    *time.Time
 	Outcome       string
@@ -85,6 +94,7 @@ type Filter struct {
 	Method         string
 	Route          string
 	Outcome        string
+	Status         *int
 	RequestID      string
 	Params         map[string]string
 	OccurredAfter  *time.Time

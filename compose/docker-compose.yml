@@ -29,6 +29,10 @@ services:
       AUTH_OPERATOR_EMAIL_CLAIM: properties.email
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5412}
       AUDIT_URL: http://operator-audit:8005
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      OTEL_SERVICE_NAME: operator
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=operator,deployment.environment=local
     volumes:
       - ./operator.yml:/etc/operator/operator.yml:ro
     networks:
@@ -60,6 +64,10 @@ services:
     environment:
       # The writer role: it can add events and their outcomes, never change or delete one.
       DATABASE_URL: postgres://audit_writer:audit_writer@operator-postgres:5432/operator?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      OTEL_SERVICE_NAME: operator-audit
+      OTEL_RESOURCE_ATTRIBUTES: service.namespace=operator,deployment.environment=local
     depends_on:
       operator-audit-migrate:
         condition: service_completed_successfully

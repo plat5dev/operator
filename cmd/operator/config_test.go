@@ -84,7 +84,7 @@ func TestConfigOrigins(t *testing.T) {
 func TestConfigErrors(t *testing.T) {
 	cases := map[string]map[string]string{
 		"no issuer":           {"AUTH_ISSUER": ""},
-		"no jwks":             {"AUTH_JWKS_URI": ""},
+		"non-url issuer without jwks": {"AUTH_ISSUER": "not-a-url", "AUTH_JWKS_URI": ""},
 		"bad jwks":            {"AUTH_JWKS_URI": "dex/keys"},
 		"no audience":         {"AUTH_ALLOWED_AUDIENCES": " , "},
 		"wildcard origin":     {"CORS_ALLOWED_ORIGINS": "*"},

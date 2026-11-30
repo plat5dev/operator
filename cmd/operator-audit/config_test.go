@@ -62,7 +62,7 @@ func TestWithRequestAbortHandler(t *testing.T) {
 	log := slog.New(slog.NewJSONHandler(&logs, nil))
 	h := withRequest(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		panic(http.ErrAbortHandler)
-	}), log)
+	}), log, nil, nil)
 
 	var recovered any
 	func() {

@@ -76,6 +76,11 @@ func (h *Handler) PutIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if created {
+		if in.Outcome != "" && in.Outcome != OutcomePending {
+			if seq, err := h.store.ExportHead(r.Context()); err == nil {
+				h.head.Advance(seq)
+			}
+		}
 		w.WriteHeader(http.StatusCreated)
 		return
 	}

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/plat5dev/operator/internal/apierr"
 	"github.com/plat5dev/operator/internal/audit"
 	"github.com/plat5dev/operator/internal/auth"
 	"github.com/plat5dev/operator/internal/authorizer"
@@ -24,12 +25,13 @@ import (
 	"github.com/plat5dev/operator/internal/identity"
 	"github.com/plat5dev/operator/internal/metrics"
 	"github.com/plat5dev/operator/internal/routes"
+	"github.com/plat5dev/operator/internal/telemetry"
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
-		log.Error("exit", "err", err)
+	fallbackLog := telemetry.NewLogger(os.Stdout)
+	if err := run(); err != nil {
+		fallbackLog.Error("exit", "err", err)
 		os.Exit(1)
 	}
 }
@@ -53,7 +55,7 @@ func buildAuthorizer(cfg routes.AuthorizerConfig, reg *metrics.Registry, getenv 
 	}), nil
 }
 
-func run(log *slog.Logger) error {
+func run() error {
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
@@ -64,18 +66,29 @@ func run(log *slog.Logger) error {
 	}
 
 	reg := metrics.NewRegistry()
+	reg.RegisterProcessCollectors()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	telem, err := telemetry.Init(ctx, "operator", reg.Gatherer())
+	if err != nil {
+		return err
+	}
+	log := telem.Logger()
+
 	authzClient, err := buildAuthorizer(fileCfg.Authorizer, reg, os.Getenv)
 	if err != nil {
 		return err
 	}
 
-	identityURL := cfg.IdentityURL
-	if identityURL == "" {
-		identityURL = fileCfg.IdentityURL()
+	resolveIdentityURL := func(fc *routes.Config) string {
+		if cfg.IdentityURL != "" {
+			return cfg.IdentityURL
+		}
+		return fc.IdentityURL()
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	identityURL := resolveIdentityURL(fileCfg)
 
 	verifier := auth.New(auth.Config{
 		Issuer:       cfg.Issuer,
@@ -88,10 +101,31 @@ func run(log *slog.Logger) error {
 	go verifier.Run(ctx)
 
 	registry := routes.NewRegistry(fileCfg)
-	if fileCfg.ControlPlaneURL != "" {
-		poller := routes.NewControlPlanePoller(fileCfg.ControlPlaneURL, nil, log, registry.SetControlPlane)
-		go poller.Run(ctx)
+	var (
+		pollerURL    string
+		pollerCancel context.CancelFunc
+	)
+	startPoller := func(cpURL string) {
+		if pollerCancel != nil {
+			pollerCancel()
+			pollerCancel = nil
+		}
+		pollerURL = cpURL
+		if cpURL == "" {
+			registry.SetControlPlane(nil)
+			return
+		}
+		pCtx, pCancel := context.WithCancel(ctx)
+		pollerCancel = pCancel
+		poller := routes.NewControlPlanePoller(cpURL, nil, log, registry.SetControlPlane)
+		go poller.Run(pCtx)
 	}
+	startPoller(fileCfg.ControlPlaneURL)
+	defer func() {
+		if pollerCancel != nil {
+			pollerCancel()
+		}
+	}()
 
 	gwCfg := gateway.Config{
 		Registry:        registry,
@@ -115,6 +149,7 @@ func run(log *slog.Logger) error {
 	gw := gateway.New(gwCfg)
 
 	var reloadMu sync.Mutex
+	currentIdentityURL := identityURL
 	reload := func() (int, error) {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
@@ -129,6 +164,17 @@ func run(log *slog.Logger) error {
 		registry.SetConfig(next)
 		verifier.SetPolicyClaims(next.PolicyClaims)
 		gw.SetAuthorizer(nextAuthz)
+		if nextIdentURL := resolveIdentityURL(next); nextIdentURL != currentIdentityURL {
+			currentIdentityURL = nextIdentURL
+			if nextIdentURL != "" {
+				gw.SetIdentity(identity.New(nextIdentURL, nil))
+			} else {
+				gw.SetIdentity(nil)
+			}
+		}
+		if next.ControlPlaneURL != pollerURL {
+			startPoller(next.ControlPlaneURL)
+		}
 		return registry.ServiceCount(), nil
 	}
 
@@ -207,6 +253,9 @@ func run(log *slog.Logger) error {
 	internalShutdown, internalCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer internalCancel()
 	_ = internal.Shutdown(internalShutdown)
+	if telemErr := telem.Shutdown(context.Background()); telemErr != nil {
+		log.Error("telemetry shutdown", "err", telemErr)
+	}
 	return err
 }
 
@@ -223,16 +272,20 @@ func internalRoutes(v *auth.Verifier, reg *metrics.Registry, reload func() (int,
 		}
 		httpx.WriteStatus(w, http.StatusOK, "healthy")
 	})
-	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
+		reqID := r.Header.Get("X-Request-ID")
+		if !httpx.ValidRequestID(reqID) {
+			reqID = httpx.NewRequestID()
+		}
+		w.Header().Set("X-Request-ID", reqID)
+		r = r.WithContext(apierr.WithRequestID(r.Context(), reqID))
 		n, err := reload()
 		if err != nil {
-			log.Error("config reload failed; keeping previous config", "err", err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			log.Error("config reload failed; keeping previous config", "request_id", reqID, "err", err)
+			apierr.ValidationMessage(w, r, err.Error())
 			return
 		}
-		log.Info("config reloaded", "services", n)
+		log.Info("config reloaded", "request_id", reqID, "services", n)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "reloaded", "services": n})

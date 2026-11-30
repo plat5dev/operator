@@ -74,8 +74,13 @@ type intentBody struct {
 	Route      *string           `json:"route"`
 	Params     map[string]string `json:"params"`
 	Path       *string           `json:"path"`
-	IP         *string           `json:"ip"`
-	UserAgent  *string           `json:"user_agent"`
+	IP            *string           `json:"ip"`
+	UserAgent     *string           `json:"user_agent"`
+	Outcome       *string           `json:"outcome"`
+	Status        *int              `json:"status"`
+	ResponseBytes *int64            `json:"response_bytes"`
+	Details       json.RawMessage   `json:"details"`
+	CreatedID     *string           `json:"created_id"`
 }
 
 type actorBody struct {
@@ -249,6 +254,51 @@ func ParseIntent(requestID string, body []byte, now time.Time) (*Intent, error) 
 		}
 	}
 
+	if req.Outcome != nil && *req.Outcome != OutcomePending {
+		switch *req.Outcome {
+		case OutcomeRejected, OutcomeResponded, OutcomeNoResponse:
+			in.Outcome = *req.Outcome
+		default:
+			bad.add("outcome")
+		}
+		switch {
+		case req.Status == nil:
+			if in.Outcome == OutcomeResponded {
+				bad.add("status")
+			}
+		case *req.Status < 100 || *req.Status > 599:
+			bad.add("status")
+		default:
+			in.Status = req.Status
+		}
+		if req.ResponseBytes != nil {
+			if *req.ResponseBytes < 0 {
+				bad.add("response_bytes")
+			} else {
+				in.ResponseBytes = req.ResponseBytes
+			}
+		} else {
+			zero := int64(0)
+			in.ResponseBytes = &zero
+		}
+		if !isNull(req.Details) {
+			details := bytes.TrimSpace(req.Details)
+			if (in.Outcome != OutcomeResponded && in.Outcome != OutcomeRejected) || len(details) > maxDetailsBytes || details[0] != '{' ||
+				!json.Valid(details) || bytes.Contains(details, []byte(`\u0000`)) {
+				bad.add("details")
+			} else {
+				in.Details = json.RawMessage(details)
+			}
+		}
+		if req.CreatedID != nil {
+			if in.Outcome != OutcomeResponded || !validCreated(*req.CreatedID) {
+				bad.add("created_id")
+			} else {
+				in.CreatedID = req.CreatedID
+			}
+		}
+	}
+
 	if err := bad.err(); err != nil {
 		return nil, err
 	}
@@ -419,6 +469,13 @@ func ParseFilter(rawQuery string) (Filter, error) {
 				continue
 			}
 			f.Outcome = value
+		case "status":
+			code, err := strconv.Atoi(value)
+			if err != nil || code < 100 || code > 599 {
+				bad.add(key)
+				continue
+			}
+			f.Status = &code
 		case "request_id":
 			if !httpx.ValidRequestID(value) {
 				bad.add(key)

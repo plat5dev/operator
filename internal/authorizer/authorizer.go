@@ -14,6 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/metrics"
 )
@@ -53,8 +56,9 @@ type Request struct {
 }
 
 type BatchItem struct {
-	Action   Action   `json:"action"`
-	Resource Resource `json:"resource"`
+	Action   Action         `json:"action"`
+	Resource Resource       `json:"resource"`
+	Context  map[string]any `json:"context,omitempty"`
 }
 
 type Result struct {
@@ -109,7 +113,7 @@ func New(cfg Config) *Client {
 			"Time spent calling the AuthZEN authorizer, by decision.",
 			[]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5}, "decision"),
 	}
-	for _, d := range []string{"allow", "deny", "error"} {
+	for _, d := range []string{"allow", "deny", "ok", "error"} {
 		c.evals.Add(0, d)
 	}
 	return c
@@ -184,7 +188,7 @@ func (c *Client) EvaluateBatch(ctx context.Context, subject Subject, reqCtx map[
 		}
 		out[i] = Result{Allowed: *ev.Decision, Reason: extractReason(ev.Context)}
 	}
-	c.observe("allow", start)
+	c.observe("ok", start)
 	return out, nil
 }
 
@@ -208,6 +212,7 @@ func (c *Client) post(ctx context.Context, path, requestID string, body []byte) 
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	res, err := c.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)

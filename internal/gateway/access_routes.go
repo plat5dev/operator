@@ -104,11 +104,15 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 			apierr.Unavailable(w, r)
 			return
 		}
-		batchIndices = append(batchIndices, i)
-		batchItems = append(batchItems, authorizer.BatchItem{
+		item := authorizer.BatchItem{
 			Action:   buildAuthZENAction(c.Method, m, asMember, res.memberType, reason),
 			Resource: buildAuthZENResource(m, res.found()),
-		})
+		}
+		if len(m.Params) > 0 {
+			item.Context = map[string]any{"params": m.Params}
+		}
+		batchIndices = append(batchIndices, i)
+		batchItems = append(batchItems, item)
 	}
 
 	if len(batchItems) > 0 {

@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,6 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/metrics"
@@ -92,21 +94,28 @@ type Node struct {
 }
 
 // Intent is everything the gateway knows before it answers or forwards. RequestID is in the URL.
+// When Outcome is set (e.g. an immediate pre-forward rejection), operator-audit stores the
+// finalized event in a single write and no follow-up PATCH is needed.
 type Intent struct {
-	RequestID  string            `json:"-"`
-	OccurredAt string            `json:"occurred_at"`
-	Actor      Actor             `json:"actor"`
-	ActingAs   *ActingAs         `json:"acting_as"`
-	Reason     *string           `json:"reason"`
-	RootID     *string           `json:"root_id"`
-	Nodes      []Node            `json:"nodes"`
-	Service    *string           `json:"service"`
-	Method     string            `json:"method"`
-	Route      *string           `json:"route"`
-	Params     map[string]string `json:"params"`
-	Path       *string           `json:"path"`
-	IP         string            `json:"ip"`
-	UserAgent  *string           `json:"user_agent"`
+	RequestID     string            `json:"-"`
+	OccurredAt    string            `json:"occurred_at"`
+	Actor         Actor             `json:"actor"`
+	ActingAs      *ActingAs         `json:"acting_as"`
+	Reason        *string           `json:"reason"`
+	RootID        *string           `json:"root_id"`
+	Nodes         []Node            `json:"nodes"`
+	Service       *string           `json:"service"`
+	Method        string            `json:"method"`
+	Route         *string           `json:"route"`
+	Params        map[string]string `json:"params"`
+	Path          *string           `json:"path"`
+	IP            string            `json:"ip"`
+	UserAgent     *string           `json:"user_agent"`
+	Outcome       OutcomeKind       `json:"outcome,omitempty"`
+	Status        *int              `json:"status,omitempty"`
+	ResponseBytes *int64            `json:"response_bytes,omitempty"`
+	Details       json.RawMessage   `json:"details,omitempty"`
+	CreatedID     *string           `json:"created_id,omitempty"`
 }
 
 type OutcomeKind string
@@ -264,14 +273,6 @@ func Path(escaped string) string {
 		s = string([]rune(s)[:MaxPathChars])
 	}
 	return s
-}
-
-// ClientIP is the TCP peer's address. X-Forwarded-For is not read.
-func ClientIP(remoteAddr string) string {
-	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		return host
-	}
-	return remoteAddr
 }
 
 // Timestamp is RFC 3339, UTC, milliseconds: 2026-10-09T18:30:00.123Z.
@@ -505,6 +506,7 @@ func (w *Writer) send(ctx context.Context, method, requestID string, body []byte
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Request-ID", requestID)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	res, err := w.client.Do(req)
 	if err != nil {
 		return 0, err

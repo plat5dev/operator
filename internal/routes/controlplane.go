@@ -253,7 +253,7 @@ func parsePermissions(raw json.RawMessage) []string {
 		return list
 	}
 	var single string
-	if err := json.Unmarshal(raw, &single); err == nil && single != "" {
+	if err := json.Unmarshal(raw, &single); err == nil && single != "" && single != "any_member" {
 		return []string{single}
 	}
 	return nil

@@ -56,6 +56,10 @@ func (s *Store) CreateIntent(ctx context.Context, in *Intent) (created bool, err
 	if in.ActingAs != nil {
 		actingAs, memberType = &in.ActingAs.MemberID, &in.ActingAs.Type
 	}
+	isFinal := in.Outcome != "" && in.Outcome != OutcomePending
+	if isFinal {
+		return s.createFinal(ctx, in, params, nodes, nodeIDs, actingAs, memberType)
+	}
 	insert := func() (pgconn.CommandTag, error) {
 		// request_id alone is the dedupe. The unique index has occurred_at too (the
 		// partition key), so check request_id within a 1-day window (pruning to 1-2
@@ -90,6 +94,61 @@ func (s *Store) CreateIntent(ctx context.Context, in *Intent) (created bool, err
 		return false, fmt.Errorf("create intent: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+func (s *Store) createFinal(ctx context.Context, in *Intent, params, nodes []byte, nodeIDs []string, actingAs, memberType *string) (bool, error) {
+	var details any
+	if in.Details != nil {
+		details = string(in.Details)
+	}
+	execTx := func() (bool, error) {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
+			return false, err
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO audit_events (id, occurred_at, request_id, actor_issuer, actor_operator_id,
+				actor_email, actor_client_id, acting_as_member_id, acting_as_type, reason, root_id, nodes,
+				node_ids, service, method, route, params, path, ip, user_agent,
+				outcome, status, response_bytes, details, created_id, finalized_seq)
+			SELECT $1::text, $2::timestamptz, $3::text, $4::text, $5::text, $6::text, $7::text,
+				$8::text, $9::text, $10::text, $11::text, $12::jsonb, $13::text[], $14::text, $15::text, $16::text,
+				$17::jsonb, $18::text, $19::text, $20::text,
+				$21::text, $22::int, $23::bigint, $24::jsonb, $25::text, nextval('export_seq')
+			WHERE NOT EXISTS (
+				SELECT 1 FROM audit_events
+				WHERE request_id = $3::text
+				  AND occurred_at >= $2::timestamptz - interval '1 day'
+				  AND occurred_at <= $2::timestamptz + interval '1 day'
+			)
+			ON CONFLICT DO NOTHING
+		`, newID(in.OccurredAt), in.OccurredAt, in.RequestID, in.Actor.Issuer, in.Actor.OperatorID,
+			in.Actor.Email, in.Actor.ClientID, actingAs, memberType, in.Reason, in.RootID, string(nodes), nodeIDs,
+			in.Service, in.Method, in.Route, string(params), in.Path, in.IP, in.UserAgent,
+			in.Outcome, in.Status, in.ResponseBytes, details, in.CreatedID)
+		if err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return tag.RowsAffected() == 1, nil
+	}
+	created, err := execTx()
+	if isNoPartition(err) {
+		if err := s.ensurePartition(ctx, in.OccurredAt); err != nil {
+			return false, err
+		}
+		created, err = execTx()
+	}
+	if err != nil {
+		return false, fmt.Errorf("create intent: %w", err)
+	}
+	return created, nil
 }
 
 // ApplyOutcome moves a pending event to its outcome. applied is false when the event
@@ -190,6 +249,9 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 	}
 	if f.Outcome != "" {
 		add("outcome = ?", f.Outcome)
+	}
+	if f.Status != nil {
+		add("status = ?", *f.Status)
 	}
 	if f.RequestID != "" {
 		add("request_id = ?", f.RequestID)

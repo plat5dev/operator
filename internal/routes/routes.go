@@ -506,16 +506,18 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 		Params:       map[string]string{},
 	}
 
-	// Match templates in priority order: explicit operator.yml -> control-plane -> built-in core.
+	// Match templates in priority order: explicit operator.yml -> built-in core -> control-plane.
+	// Built-in templates for identity/audit/operator-audit are kind-agnostic and must not be
+	// shadowed by customer-gateway per-kind routes from the control plane.
 	var groups [][]*Route
 	if staticSvc != nil && len(staticSvc.Routes) > 0 {
 		groups = append(groups, staticSvc.Routes)
 	}
-	if cpSvc != nil && len(cpSvc.Routes) > 0 {
-		groups = append(groups, cpSvc.Routes)
-	}
 	if bi, ok := builtinTemplates[service]; ok {
 		groups = append(groups, bi)
+	}
+	if cpSvc != nil && len(cpSvc.Routes) > 0 {
+		groups = append(groups, cpSvc.Routes)
 	}
 	for _, list := range groups {
 		for _, rt := range list {

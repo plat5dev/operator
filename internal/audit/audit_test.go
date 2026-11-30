@@ -297,9 +297,6 @@ func TestText(t *testing.T) {
 	if got := Path("/" + strings.Repeat("a", MaxPathChars+10)); len(got) != MaxPathChars {
 		t.Fatalf("path %d chars", len(got))
 	}
-	if ClientIP("203.0.113.7:4312") != "203.0.113.7" || ClientIP("[::1]:80") != "::1" || ClientIP("pipe") != "pipe" {
-		t.Fatal("ClientIP")
-	}
 	if Timestamp(time.Date(2026, 10, 9, 18, 30, 0, 123_456_789, time.FixedZone("x", 3600))) != "2026-10-09T17:30:00.123Z" {
 		t.Fatal("Timestamp")
 	}

@@ -17,17 +17,23 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/plat5dev/operator/internal/apierr"
 	"github.com/plat5dev/operator/internal/db"
 	"github.com/plat5dev/operator/internal/events"
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/metrics"
+	"github.com/plat5dev/operator/internal/telemetry"
 )
 
 const (
@@ -37,7 +43,7 @@ const (
 )
 
 func main() {
-	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	log := telemetry.NewLogger(os.Stdout)
 	cmd := ""
 	var args []string
 	if len(os.Args) > 1 {
@@ -126,6 +132,16 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	}
 
 	reg := metrics.NewRegistry()
+	reg.RegisterProcessCollectors()
+	telem, err := telemetry.Init(ctx, "operator-audit", reg.Gatherer())
+	if err != nil {
+		return err
+	}
+	log = telem.Logger()
+	httpRequests := reg.Counter("http_requests_total",
+		"Total HTTP requests served by operator-audit.", "method", "route", "status")
+	httpDuration := reg.Histogram("http_request_duration_seconds",
+		"HTTP request latency on operator-audit.", metrics.HTTPBuckets, "method", "route")
 	stale := reg.Gauge("operator_audit_stale_pending",
 		"Events from the last 24 hours still pending after 10 minutes. Checked every minute.")
 	var wg sync.WaitGroup
@@ -171,8 +187,8 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	internal.HandleFunc("/", apierr.NotFound)
 
 	servers := []*http.Server{
-		{Addr: net.JoinHostPort("", cfg.Port), Handler: withRequest(public, log), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
-		{Addr: net.JoinHostPort("", cfg.InternalPort), Handler: withRequest(internal, log), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second},
+		{Addr: net.JoinHostPort("", cfg.Port), Handler: withRequest(public, log, httpRequests, httpDuration), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
+		{Addr: net.JoinHostPort("", cfg.InternalPort), Handler: withRequest(internal, log, httpRequests, httpDuration), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second},
 	}
 	log.Info("starting", "port", cfg.Port, "internal_port", cfg.InternalPort, "version", db.LatestVersion())
 
@@ -184,7 +200,6 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 			}
 		}()
 	}
-	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
@@ -196,6 +211,9 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 		_ = srv.Shutdown(shutdown)
 	}
 	wg.Wait()
+	if telemErr := telem.Shutdown(context.Background()); telemErr != nil {
+		log.Error("telemetry shutdown", "err", telemErr)
+	}
 	return err
 }
 
@@ -220,34 +238,59 @@ func countStale(ctx context.Context, store *events.Store, g *metrics.Gauge, log 
 	}
 }
 
-// withRequest carries the gateway's request id into error envelopes and logs one line
-// per request, health and metrics aside.
-func withRequest(next http.Handler, log *slog.Logger) http.Handler {
+// withRequest carries the gateway's request id, traces/records HTTP RED metrics, and logs one line
+// per request, health, metrics, and normal long-poll export reads aside.
+func withRequest(next http.Handler, log *slog.Logger, httpRequests *metrics.Counter, httpDuration *metrics.Histogram) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		id := r.Header.Get("X-Request-ID")
 		if !httpx.ValidRequestID(id) {
 			id = httpx.NewRequestID()
 		}
-		r = r.WithContext(apierr.WithRequestID(r.Context(), id))
+		isQuietPath := r.URL.Path == "/health/live" || r.URL.Path == "/health/ready" || r.URL.Path == "/metrics" ||
+			(r.Method == http.MethodGet && r.URL.Path == "/internal/events")
+		var span trace.Span
+		ctx := apierr.WithRequestID(r.Context(), id)
+		if !isQuietPath {
+			parentCtx := otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(r.Header))
+			ctx, span = otel.Tracer("operator-audit").Start(parentCtx, r.Method,
+				trace.WithSpanKind(trace.SpanKindServer),
+				trace.WithAttributes(attribute.String("http.request.method", r.Method)),
+			)
+		}
+		r = r.WithContext(ctx)
 		rec := &httpx.Recorder{ResponseWriter: w}
 		defer func() {
 			rv := recover()
 			if rv != nil && rv != http.ErrAbortHandler {
-				log.Error("panic", "request_id", id, "panic", rv)
+				log.ErrorContext(r.Context(), "panic", "request_id", id, "panic", rv)
 				if rec.Status == 0 {
 					apierr.Internal(rec, r)
 				}
 			}
-			quiet := r.Pattern == "GET /health/live" || r.Pattern == "GET /health/ready" || r.Pattern == "GET /metrics" ||
-				(r.Pattern == "GET /internal/events" && rec.Status < 500)
-			if !quiet {
-				route := r.Pattern
-				if route == "" || route == "/" {
-					route = r.Method + " " + r.URL.EscapedPath()
+			route := r.Pattern
+			if route == "" || route == "/" {
+				route = r.Method + " " + r.URL.EscapedPath()
+			}
+			dur := time.Since(start)
+			if span != nil {
+				span.SetName(route)
+				span.SetAttributes(
+					attribute.String("http.route", route),
+					attribute.Int("http.response.status_code", rec.Status),
+				)
+				span.End()
+				if httpRequests != nil {
+					httpRequests.Inc(r.Method, route, strconv.Itoa(rec.Status))
 				}
-				log.Info("request", "request_id", id, "route", route, "status", rec.Status,
-					"duration_ms", time.Since(start).Milliseconds())
+				if httpDuration != nil {
+					httpDuration.Observe(dur.Seconds(), r.Method, route)
+				}
+			}
+			quiet := isQuietPath && rec.Status < 500
+			if !quiet {
+				log.InfoContext(r.Context(), "request", "request_id", id, "route", route, "status", rec.Status,
+					"duration_ms", dur.Milliseconds())
 			}
 			if rv == http.ErrAbortHandler {
 				panic(rv)

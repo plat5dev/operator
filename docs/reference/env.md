@@ -15,7 +15,8 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `IDENTITY_URL` | | Plat5 identity's public base URL, e.g. `http://identity:3000`. Defaults to `services.identity.url` in `CONFIG_FILE` when unset |
 | `AUTHORIZER_MODE` | | Optional override for `authorizer.mode` (`authzen` or `disabled`) |
 | `AUTHORIZER_URL` | | Optional override for `authorizer.url` |
-| `AUTH_ISSUER`, `AUTH_JWKS_URI`, `AUTH_ALLOWED_AUDIENCES` | | Required. [`reference/idp.md`](idp.md) |
+| `AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES` | | Required. [`reference/idp.md`](idp.md) |
+| `AUTH_JWKS_URI` | | Optional. Explicit JWKS URL; when omitted, discovered from `{AUTH_ISSUER}/.well-known/openid-configuration` (falling back to `/.well-known/oauth-authorization-server`) |
 | `AUTH_OPERATOR_ID_CLAIM` | `sub` | [`reference/idp.md`](idp.md) |
 | `AUTH_OPERATOR_EMAIL_CLAIM` | `email` | [`reference/idp.md`](idp.md) |
 | `TRUSTED_PROXIES` | empty | Comma-separated IPs/CIDRs trusted for `X-Forwarded-For` ([client IP](gateway.md#client-ip)) |
@@ -36,3 +37,5 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `INTERNAL_PORT` | `8005` | `/health/*`, `/metrics`, `/internal/events` (writes and export feed) |
 | `DATABASE_URL` | | Required. The owner role for `migrate` and `prune`, the writer for `serve` |
 | `WRITER_ROLE` | | Required by `migrate`. The role it grants the writer's rights |
+
+Both binaries also support standard Plat5 OpenTelemetry env vars (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_TRACES_SAMPLER_RATIO`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_SDK_DISABLED`), emitting Plat5-format JSON logs (`timestamp`, `level`, `message`, `trace_id`, `span_id`) and Prometheus HTTP RED + process metrics on `/metrics`.
