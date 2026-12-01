@@ -22,6 +22,8 @@ var builtinTemplates = map[string][]*Route{
 		{Path: "/nodes/{root_id}/members", Node: "root_id", Methods: []string{"GET", "POST"}},
 		{Path: "/nodes/{root_id}/members/{member_id}", Node: "root_id", Methods: []string{"GET", "DELETE"}},
 		{Path: "/nodes/{root_id}/members/{member_id}/status", Node: "root_id", Methods: []string{"PATCH"}},
+		{Path: "/nodes/{root_id}/members/{member_id}/keys", Node: "root_id", Methods: []string{"GET", "POST"}},
+		{Path: "/nodes/{root_id}/members/{member_id}/keys/{key_id}", Node: "root_id", Methods: []string{"PATCH", "DELETE"}},
 		{Path: "/nodes/{root_id}/groups", Node: "root_id", Methods: []string{"GET", "POST"}},
 		{Path: "/nodes/{root_id}/groups/{group_id}", Node: "root_id", Methods: []string{"GET", "PATCH", "DELETE"}},
 		{Path: "/nodes/{root_id}/groups/{group_id}/members", Node: "root_id", Methods: []string{"GET", "POST"}},
