@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -174,8 +175,8 @@ func Init(ctx context.Context, defaultServiceName string, gatherer prometheus.Ga
 	return t, nil
 }
 
-func (t *Telemetry) Logger() *slog.Logger                  { return t.logger }
-func (t *Telemetry) TracerProvider() trace.TracerProvider   { return t.tracerProvider }
+func (t *Telemetry) Logger() *slog.Logger                      { return t.logger }
+func (t *Telemetry) TracerProvider() trace.TracerProvider      { return t.tracerProvider }
 func (t *Telemetry) Propagator() propagation.TextMapPropagator { return t.propagator }
 
 // Shutdown flushes exporters when OTLP is enabled.
@@ -377,7 +378,7 @@ func samplerRatio() (float64, error) {
 		return 1, nil
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || f < 0 || f > 1 {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1 {
 		return 0, fmt.Errorf("OTEL_TRACES_SAMPLER_RATIO is %q: want a number from 0 to 1", v)
 	}
 	return f, nil

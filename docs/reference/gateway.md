@@ -24,7 +24,7 @@ Member lookups aren't cached: a removed member is refused on the next request.
 When `authorizer.mode` is `authzen` (default), every valid service request calls `POST {url}/access/v1/evaluation` live (no caching, fail closed):
 
 - **Subject:** `{ "type": "operator", "id": "<operator_id>", "properties": { "issuer": "…", "email"?: "…", "client_id"?: "…", "claims"?: { … } } }`.
-- **Action:** `{ "name": "<METHOD>", "properties": { "service": "…", "method": "…", "path": "<upstream_path>", "route"?: "<template>", "acting_as"?: "<member_id>", "acting_as_type"?: "user"|"service_account", "reason"?: "…" } }`.
+- **Action:** `{ "name": "<method>", "properties": { "service": "…", "method": "<METHOD>", "path": "<upstream_path>", "route"?: "<template>", "acting_as"?: "<member_id>", "acting_as_type"?: "user"|"service_account", "reason"?: "…" } }` — `action.name` is the lowercase HTTP method (`get`, `head`, `post`, `put`, `patch`, `delete`), while `action.properties.method` carries the raw uppercase HTTP method (e.g. `GET`, `POST`).
 - **Resource:**
   - When a node chain was resolved: `{ "type": "<leaf_kind>", "id": "<leaf_id>", "properties": { "root_id": "…", "<kind>_id": "…", "nodes": […], "plat5_permissions"?: […] } }`.
   - When unscoped: `{ "type": "service", "id": "<service>", "properties": { "plat5_permissions"?: […] } }`.

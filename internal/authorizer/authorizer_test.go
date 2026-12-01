@@ -23,7 +23,7 @@ func TestEvaluateAllowAndDeny(t *testing.T) {
 		gotReqID = r.Header.Get("X-Request-ID")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 		act := gotBody["action"].(map[string]any)
-		if act["name"] == "DELETE" {
+		if act["name"] == "delete" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"decision": false,
 				"context":  map[string]any{"reason": "ticket required"},
@@ -37,7 +37,7 @@ func TestEvaluateAllowAndDeny(t *testing.T) {
 	c := New(Config{URL: srv.URL, Token: "pdp-secret", Timeout: 2 * time.Second})
 	res, err := c.Evaluate(context.Background(), Request{
 		Subject:  Subject{Type: "operator", ID: "op_1"},
-		Action:   Action{Name: "GET"},
+		Action:   Action{Name: "get"},
 		Resource: Resource{Type: "service", ID: "identity"},
 		Context:  map[string]any{"request_id": "req-1"},
 	})
@@ -50,7 +50,7 @@ func TestEvaluateAllowAndDeny(t *testing.T) {
 
 	res, err = c.Evaluate(context.Background(), Request{
 		Subject:  Subject{Type: "operator", ID: "op_1"},
-		Action:   Action{Name: "DELETE"},
+		Action:   Action{Name: "delete"},
 		Resource: Resource{Type: "project", ID: "01jbx"},
 		Context:  map[string]any{"request_id": "req-2"},
 	})
@@ -76,7 +76,7 @@ func TestEvaluateFailClosed(t *testing.T) {
 			c := New(Config{URL: srv.URL})
 			_, err := c.Evaluate(context.Background(), Request{
 				Subject:  Subject{Type: "operator", ID: "op_1"},
-				Action:   Action{Name: "GET"},
+				Action:   Action{Name: "get"},
 				Resource: Resource{Type: "service", ID: "api"},
 			})
 			if !errors.Is(err, ErrUnavailable) {
@@ -102,7 +102,7 @@ func TestEvaluateBatch(t *testing.T) {
 		}
 		out := make([]map[string]any, len(req.Evaluations))
 		for i, item := range req.Evaluations {
-			if item.Action.Name == "GET" {
+			if item.Action.Name == "get" {
 				out[i] = map[string]any{"decision": true}
 			} else {
 				out[i] = map[string]any{"decision": false, "context": map[string]any{"reason": "read-only"}}
@@ -117,8 +117,8 @@ func TestEvaluateBatch(t *testing.T) {
 		Subject{Type: "operator", ID: "op_1"},
 		map[string]any{"request_id": "r1"},
 		[]BatchItem{
-			{Action: Action{Name: "GET"}, Resource: Resource{Type: "service", ID: "identity"}},
-			{Action: Action{Name: "POST"}, Resource: Resource{Type: "service", ID: "identity"}},
+			{Action: Action{Name: "get"}, Resource: Resource{Type: "service", ID: "identity"}},
+			{Action: Action{Name: "post"}, Resource: Resource{Type: "service", ID: "identity"}},
 		},
 	)
 	if err != nil || len(res) != 2 || !res[0].Allowed || res[1].Allowed || res[1].Reason != "read-only" {

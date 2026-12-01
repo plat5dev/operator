@@ -63,17 +63,17 @@ func (v Invalid) err() error {
 }
 
 type intentBody struct {
-	OccurredAt *string           `json:"occurred_at"`
-	Actor      *actorBody        `json:"actor"`
-	ActingAs   *actingAsBody     `json:"acting_as"`
-	Reason     *string           `json:"reason"`
-	RootID     *string           `json:"root_id"`
-	Nodes      *[]nodeBody       `json:"nodes"`
-	Service    *string           `json:"service"`
-	Method     *string           `json:"method"`
-	Route      *string           `json:"route"`
-	Params     map[string]string `json:"params"`
-	Path       *string           `json:"path"`
+	OccurredAt    *string           `json:"occurred_at"`
+	Actor         *actorBody        `json:"actor"`
+	ActingAs      *actingAsBody     `json:"acting_as"`
+	Reason        *string           `json:"reason"`
+	RootID        *string           `json:"root_id"`
+	Nodes         *[]nodeBody       `json:"nodes"`
+	Service       *string           `json:"service"`
+	Method        *string           `json:"method"`
+	Route         *string           `json:"route"`
+	Params        map[string]string `json:"params"`
+	Path          *string           `json:"path"`
 	IP            *string           `json:"ip"`
 	UserAgent     *string           `json:"user_agent"`
 	Outcome       *string           `json:"outcome"`

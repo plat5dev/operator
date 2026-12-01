@@ -541,8 +541,20 @@ func TestDiscoverHTTPSDowngradeAndUserinfoRejected(t *testing.T) {
 			wantErr: "must use https",
 		},
 		{
-			name:    "userinfo in jwks_uri",
-			jwksURI: func(httpsURL string) string { return strings.Replace(httpsURL, "https://", "https://user:pass@", 1) + "/keys" },
+			name: "userinfo in jwks_uri",
+			jwksURI: func(httpsURL string) string {
+				return strings.Replace(httpsURL, "https://", "https://user:pass@", 1) + "/keys"
+			},
+			wantErr: "invalid jwks_uri",
+		},
+		{
+			name:    "fragment in jwks_uri",
+			jwksURI: func(httpsURL string) string { return httpsURL + "/keys#frag" },
+			wantErr: "invalid jwks_uri",
+		},
+		{
+			name:    "trailing # in jwks_uri",
+			jwksURI: func(httpsURL string) string { return httpsURL + "/keys#" },
 			wantErr: "invalid jwks_uri",
 		},
 	}
@@ -614,4 +626,21 @@ func TestDiscoverAndJWKSRedirectBlocked(t *testing.T) {
 			t.Fatalf("redirect target was hit %d times", targetHits.Load())
 		}
 	})
+}
+
+func TestDiscoverRejectsInvalidIssuerTrailingQueryAndFragment(t *testing.T) {
+	for _, badIssuer := range []string{
+		"https://idp.test?",
+		"https://idp.test#",
+		"https://idp.test#frag",
+		"https://idp.test?foo=bar",
+	} {
+		t.Run(badIssuer, func(t *testing.T) {
+			v := New(Config{Issuer: badIssuer, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			err := v.Refresh(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "invalid issuer URL") {
+				t.Fatalf("err = %v, want invalid issuer URL", err)
+			}
+		})
+	}
 }

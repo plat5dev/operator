@@ -242,7 +242,8 @@ func (v *Verifier) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jo
 func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
 	issuerURL, err := url.Parse(v.cfg.Issuer)
 	if err != nil || (issuerURL.Scheme != "http" && issuerURL.Scheme != "https") ||
-		issuerURL.Host == "" || issuerURL.RawQuery != "" || issuerURL.Fragment != "" || issuerURL.User != nil {
+		issuerURL.Host == "" || issuerURL.RawQuery != "" || issuerURL.ForceQuery ||
+		issuerURL.Fragment != "" || strings.Contains(v.cfg.Issuer, "#") || issuerURL.User != nil {
 		return "", errors.New("jwks discovery failed: invalid issuer URL")
 	}
 	origin := issuerURL.Scheme + "://" + issuerURL.Host
@@ -296,7 +297,8 @@ func validateJWKSURI(raw, issuerScheme string) error {
 		return errors.New("missing jwks_uri")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Fragment != "" || strings.Contains(raw, "#") {
 		return errors.New("invalid jwks_uri")
 	}
 	if issuerScheme == "https" && u.Scheme != "https" {

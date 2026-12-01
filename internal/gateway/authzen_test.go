@@ -52,7 +52,8 @@ func TestAuthZENAllowDenyAndUnavailable(t *testing.T) {
 		if az.lastReq.Subject.Type != "operator" || az.lastReq.Subject.ID != "op_1" {
 			t.Fatalf("subject = %+v", az.lastReq.Subject)
 		}
-		if az.lastReq.Action.Name != "POST" || az.lastReq.Action.Properties["reason"] != "ZD-123" ||
+		if az.lastReq.Action.Name != "post" || az.lastReq.Action.Properties["method"] != "POST" ||
+			az.lastReq.Action.Properties["reason"] != "ZD-123" ||
 			az.lastReq.Action.Properties["acting_as"] != danaID || az.lastReq.Action.Properties["service"] != "identity" ||
 			az.lastReq.Action.Properties["route"] != "/nodes/{node_id}/children/{kind}" {
 			t.Fatalf("action = %+v", az.lastReq.Action)
@@ -108,10 +109,12 @@ func TestAccessRoutesBatch(t *testing.T) {
 		batch: func(items []authorizer.BatchItem) ([]authorizer.Result, error) {
 			out := make([]authorizer.Result, len(items))
 			for i, it := range items {
-				if it.Action.Name == "GET" {
+				if it.Action.Name == "get" && it.Action.Properties["method"] == "GET" {
 					out[i] = authorizer.Result{Allowed: true}
-				} else {
+				} else if it.Action.Name == "delete" && it.Action.Properties["method"] == "DELETE" {
 					out[i] = authorizer.Result{Allowed: false, Reason: "read-only"}
+				} else {
+					t.Errorf("unexpected batch action: %+v", it.Action)
 				}
 			}
 			return out, nil

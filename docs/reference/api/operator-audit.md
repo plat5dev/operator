@@ -82,6 +82,7 @@ On operator-audit's public port, reached through the gateway at `GET /services/o
 | `reason` | Exact match on `reason` |
 | `node_id` | Events on this node or below it: any event whose `nodes` contains it |
 | `service`, `method`, `outcome`, `request_id`, `created_id` | Exact match |
+| `status` | HTTP status code (integer 100–599) |
 | `route` | Exact template, e.g. `/nodes/{node_id}/bindings` |
 | `params[<name>]` | A path param's value, e.g. `params[member_id]=01j9zx6n…`. One per name; several names AND |
 | `occurred_after`, `occurred_before` | RFC 3339. After is inclusive, before is exclusive |

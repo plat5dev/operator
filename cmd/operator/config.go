@@ -71,17 +71,18 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, errors.New("AUTH_ISSUER is required"))
 	} else {
 		u, err := url.Parse(c.Issuer)
+		hasForbidden := u != nil && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.Issuer, "#") || u.User != nil)
 		if c.JWKSURI == "" {
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-				u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || hasForbidden {
 				errs = append(errs, errors.New("AUTH_ISSUER must be an http or https URL with no query, fragment, or userinfo when AUTH_JWKS_URI is unset"))
 			}
-		} else if err == nil && (u.RawQuery != "" || u.Fragment != "" || u.User != nil) {
+		} else if err == nil && hasForbidden {
 			errs = append(errs, errors.New("AUTH_ISSUER must not contain query, fragment, or userinfo"))
 		}
 	}
 	if c.JWKSURI != "" {
-		if u, err := url.Parse(c.JWKSURI); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if u, err := url.Parse(c.JWKSURI); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.Fragment != "" || strings.Contains(c.JWKSURI, "#") || u.User != nil {
 			errs = append(errs, errors.New("AUTH_JWKS_URI must be an http or https URL"))
 		}
 	}

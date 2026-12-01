@@ -219,13 +219,14 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 	wait, cancel := context.WithTimeout(ctx, h.wait)
 	defer cancel()
 	for {
+		epoch := h.head.Epoch()
 		head, err := h.store.ExportHead(ctx)
 		if err != nil {
 			h.log.ErrorContext(ctx, "read audit export head", "request_id", apierr.RequestID(ctx), "err", err)
 			writeStoreErr(w, r, err)
 			return
 		}
-		h.head.Sync(head)
+		h.head.Sync(head, epoch)
 		if after > head {
 			apierr.CursorAhead(w, r)
 			return

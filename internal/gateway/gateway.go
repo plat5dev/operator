@@ -667,7 +667,7 @@ func buildAuthZENAction(method string, m *routes.Resolution, asMember, memberTyp
 	if reason != "" {
 		props["reason"] = reason
 	}
-	return authorizer.Action{Name: method, Properties: props}
+	return authorizer.Action{Name: strings.ToLower(method), Properties: props}
 }
 
 func buildAuthZENResource(m *routes.Resolution, chain []identity.Node) authorizer.Resource {

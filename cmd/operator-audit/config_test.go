@@ -55,15 +55,15 @@ func TestConfigErrors(t *testing.T) {
 		cmd string
 		env map[string]string
 	}{
-		"no command":      {"", map[string]string{"DATABASE_URL": "x"}},
-		"unknown command": {"run", map[string]string{"DATABASE_URL": "x"}},
-		"serve no db":          {"serve", map[string]string{}},
-		"serve bad port":       {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "http"}},
-		"serve port zero":      {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "0"}},
-		"serve port too high":  {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "65536"}},
-		"serve port negative":  {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "-1"}},
-		"migrate no role":      {"migrate", map[string]string{"DATABASE_URL": "x"}},
-		"migrate no db":   {"migrate", map[string]string{"WRITER_ROLE": "w"}},
+		"no command":          {"", map[string]string{"DATABASE_URL": "x"}},
+		"unknown command":     {"run", map[string]string{"DATABASE_URL": "x"}},
+		"serve no db":         {"serve", map[string]string{}},
+		"serve bad port":      {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "http"}},
+		"serve port zero":     {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "0"}},
+		"serve port too high": {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "65536"}},
+		"serve port negative": {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "-1"}},
+		"migrate no role":     {"migrate", map[string]string{"DATABASE_URL": "x"}},
+		"migrate no db":       {"migrate", map[string]string{"WRITER_ROLE": "w"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
