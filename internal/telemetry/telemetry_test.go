@@ -1,7 +1,11 @@
 package telemetry
 
 import (
+	"context"
 	"testing"
+
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 )
 
 func TestSamplerRatio(t *testing.T) {
@@ -43,5 +47,34 @@ func TestParseSettingsRejectsNaNSamplerRatio(t *testing.T) {
 	t.Setenv("OTEL_TRACES_SAMPLER_RATIO", "NaN")
 	if _, err := parseSettings(); err == nil {
 		t.Fatal("parseSettings accepted OTEL_TRACES_SAMPLER_RATIO=NaN")
+	}
+}
+
+func TestBuildResourceOmitsOwnerAndCommandArgs(t *testing.T) {
+	t.Setenv("USER", "")
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+
+	res, err := buildResource(context.Background(), "operator")
+	if err != nil {
+		t.Fatalf("buildResource failed: %v", err)
+	}
+	set := res.Set()
+	if v, ok := set.Value(semconv.ServiceNameKey); !ok || v.AsString() != "operator" {
+		t.Fatalf("service.name = %v (ok=%v), want operator", v, ok)
+	}
+	if _, ok := set.Value(semconv.ProcessPIDKey); !ok {
+		t.Fatal("missing process.pid")
+	}
+	if _, ok := set.Value(semconv.ProcessRuntimeNameKey); !ok {
+		t.Fatal("missing process.runtime.name")
+	}
+	for _, key := range []attribute.Key{
+		semconv.ProcessOwnerKey,
+		semconv.ProcessCommandArgsKey,
+		semconv.ProcessExecutablePathKey,
+	} {
+		if v, ok := set.Value(key); ok {
+			t.Fatalf("unexpected %s=%v", key, v)
+		}
 	}
 }

@@ -208,7 +208,14 @@ func buildResource(ctx context.Context, defaultServiceName string) (*resource.Re
 	return resource.New(ctx,
 		resource.WithAttributes(defaults...),
 		resource.WithFromEnv(),
-		resource.WithProcess(),
+		// Omit WithProcessOwner (os/user.Current fails in CGO_ENABLED=0 containers
+		// with numeric UIDs not in /etc/passwd), WithProcessCommandArgs (can leak
+		// CLI args), and WithProcessExecutablePath (/proc/self/exe).
+		resource.WithProcessPID(),
+		resource.WithProcessExecutableName(),
+		resource.WithProcessRuntimeName(),
+		resource.WithProcessRuntimeVersion(),
+		resource.WithProcessRuntimeDescription(),
 		resource.WithTelemetrySDK(),
 	)
 }
