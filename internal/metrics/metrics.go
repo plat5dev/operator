@@ -2,6 +2,7 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -49,13 +50,25 @@ type Counter struct {
 	vec    *prometheus.CounterVec
 }
 
-// Counter registers a counter with these label names.
+// Counter registers a counter with these label names. If an identical counter is already
+// registered, the existing collector is reused so values remain monotonic across reloads.
 func (r *Registry) Counter(name, help string, labels ...string) *Counter {
 	vec := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: name,
 		Help: help,
 	}, labels)
-	r.prom.MustRegister(vec)
+	if err := r.prom.Register(vec); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(*prometheus.CounterVec); ok {
+				vec = existing
+			} else {
+				panic(err)
+			}
+		} else {
+			panic(err)
+		}
+	}
 	return &Counter{name: name, labels: labels, vec: vec}
 }
 
@@ -108,13 +121,25 @@ type Histogram struct {
 }
 
 // Histogram registers a histogram. buckets are upper bounds in increasing order; +Inf is implied.
+// If an identical histogram is already registered, the existing collector is reused.
 func (r *Registry) Histogram(name, help string, buckets []float64, labels ...string) *Histogram {
 	vec := prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    name,
 		Help:    help,
 		Buckets: buckets,
 	}, labels)
-	r.prom.MustRegister(vec)
+	if err := r.prom.Register(vec); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(*prometheus.HistogramVec); ok {
+				vec = existing
+			} else {
+				panic(err)
+			}
+		} else {
+			panic(err)
+		}
+	}
 	return &Histogram{name: name, labels: labels, vec: vec}
 }
 

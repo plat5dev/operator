@@ -69,9 +69,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 	var errs []error
 	if c.Issuer == "" {
 		errs = append(errs, errors.New("AUTH_ISSUER is required"))
-	} else if c.JWKSURI == "" {
-		if u, err := url.Parse(c.Issuer); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, errors.New("AUTH_ISSUER must be an http or https URL when AUTH_JWKS_URI is unset"))
+	} else {
+		u, err := url.Parse(c.Issuer)
+		if c.JWKSURI == "" {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+				errs = append(errs, errors.New("AUTH_ISSUER must be an http or https URL with no query, fragment, or userinfo when AUTH_JWKS_URI is unset"))
+			}
+		} else if err == nil && (u.RawQuery != "" || u.Fragment != "" || u.User != nil) {
+			errs = append(errs, errors.New("AUTH_ISSUER must not contain query, fragment, or userinfo"))
 		}
 	}
 	if c.JWKSURI != "" {
@@ -84,9 +90,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, errors.New("PORT must be a port number"))
+	} else {
+		c.Port = strconv.Itoa(p)
 	}
 	if p, err := strconv.Atoi(c.InternalPort); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, errors.New("INTERNAL_PORT must be a port number"))
+	} else {
+		c.InternalPort = strconv.Itoa(p)
 	}
 	timeout, err := time.ParseDuration(get("UPSTREAM_TIMEOUT", "30s"))
 	if err != nil || timeout <= 0 {

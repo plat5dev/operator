@@ -56,11 +56,13 @@ The intent is written after routing/node resolution and before anything past aut
 
 ## Delivery
 
-Two writes per event, both keyed by `request_id`.
+Two writes for requests that proceed to AuthZEN or upstream forwarding, and a single finalized write for immediate pre-forward rejections — all keyed by `request_id`.
 
-**Intent.** Written before this gateway answers, calls AuthZEN, or forwards, and the client waits on it. It carries every event field except the outcome fields. Each attempt times out at 500ms, with up to 3 attempts within 1s. If none succeeds, this gateway answers **503** and doesn't call the service. It then sends a `rejected` / `503` outcome in the background, because the intent may have landed without this gateway seeing it.
+**Immediate pre-forward rejections.** When the gateway rejects a request before AuthZEN or forwarding (malformed path, unknown service, invalid headers, node not found, inactive member, or identity unavailable), it writes a single finalized `rejected` event via `PUT /internal/events/{request_id}` synchronously before answering, with no follow-up `PATCH`.
 
-**Outcome.** Written after the response, rejection, or failure. The client doesn't wait on it. This gateway queues it in process and retries with backoff for about five minutes. The queue is bounded. An outcome that overflows the queue or runs out of retries is dropped, logged and counted. On shutdown, this gateway stops taking requests, then sends what is queued for up to 10 seconds.
+**Intent.** For requests that proceed to AuthZEN and upstream forwarding, written before this gateway calls AuthZEN or forwards, and the client waits on it. It carries every event field except the outcome fields. Each attempt times out at 500ms, with up to 3 attempts within 1s. If none succeeds, this gateway answers **503** and doesn't call the service. It then sends a `rejected` / `503` outcome in the background, because the intent may have landed without this gateway seeing it.
+
+**Outcome.** Written after the response, AuthZEN denial, or failure on a pending intent. The client doesn't wait on it. This gateway queues it in process and retries with backoff for about five minutes. The queue is bounded. An outcome that overflows the queue or runs out of retries is dropped, logged and counted. On shutdown, this gateway stops taking requests, then sends what is queued for up to 10 seconds.
 
 Both writes are idempotent. A retried intent doesn't create a second event. An outcome is applied once, `pending` → final; a later outcome for the same request changes nothing.
 

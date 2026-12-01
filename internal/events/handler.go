@@ -23,8 +23,8 @@ const (
 )
 
 type store interface {
-	CreateIntent(ctx context.Context, in *Intent) (bool, error)
-	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (bool, error)
+	CreateIntent(ctx context.Context, in *Intent) (bool, int64, error)
+	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (bool, int64, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
 	ExportHead(ctx context.Context) (int64, error)
 	Export(ctx context.Context, after int64, limit int) ([]*Event, bool, error)
@@ -58,7 +58,7 @@ func (h *Handler) MountPublic(mux *http.ServeMux) {
 	mux.HandleFunc("GET /operator-audit-events", h.List)
 }
 
-// PutIntent creates the pending event, or leaves an existing one alone.
+// PutIntent creates the pending (or single-write final) event, or leaves an existing one alone.
 func (h *Handler) PutIntent(w http.ResponseWriter, r *http.Request) {
 	body, ok := readBody(w, r)
 	if !ok {
@@ -69,17 +69,15 @@ func (h *Handler) PutIntent(w http.ResponseWriter, r *http.Request) {
 		invalid(w, r, err)
 		return
 	}
-	created, err := h.store.CreateIntent(r.Context(), in)
+	created, seq, err := h.store.CreateIntent(r.Context(), in)
 	if err != nil {
-		h.log.Error("create audit intent", "request_id", in.RequestID, "err", err)
+		h.log.ErrorContext(r.Context(), "create audit intent", "request_id", in.RequestID, "err", err)
 		writeStoreErr(w, r, err)
 		return
 	}
 	if created {
-		if in.Outcome != "" && in.Outcome != OutcomePending {
-			if seq, err := h.store.ExportHead(r.Context()); err == nil {
-				h.head.Advance(seq)
-			}
+		if seq > 0 {
+			h.head.Advance(seq)
 		}
 		w.WriteHeader(http.StatusCreated)
 		return
@@ -99,20 +97,18 @@ func (h *Handler) PatchOutcome(w http.ResponseWriter, r *http.Request) {
 		invalid(w, r, err)
 		return
 	}
-	applied, err := h.store.ApplyOutcome(r.Context(), requestID, out)
+	applied, seq, err := h.store.ApplyOutcome(r.Context(), requestID, out)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			apierr.NotFound(w, r)
 			return
 		}
-		h.log.Error("apply audit outcome", "request_id", requestID, "err", err)
+		h.log.ErrorContext(r.Context(), "apply audit outcome", "request_id", requestID, "err", err)
 		writeStoreErr(w, r, err)
 		return
 	}
-	if applied {
-		if seq, err := h.store.ExportHead(r.Context()); err == nil {
-			h.head.Advance(seq)
-		}
+	if applied && seq > 0 {
+		h.head.Advance(seq)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -197,7 +193,7 @@ func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	list, hasMore, err := h.store.List(r.Context(), f)
 	if err != nil {
-		h.log.Error("list audit events", "request_id", apierr.RequestID(r.Context()), "err", err)
+		h.log.ErrorContext(r.Context(), "list audit events", "request_id", apierr.RequestID(r.Context()), "err", err)
 		writeStoreErr(w, r, err)
 		return
 	}
@@ -225,7 +221,7 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 	for {
 		head, err := h.store.ExportHead(ctx)
 		if err != nil {
-			h.log.Error("read audit export head", "request_id", apierr.RequestID(ctx), "err", err)
+			h.log.ErrorContext(ctx, "read audit export head", "request_id", apierr.RequestID(ctx), "err", err)
 			writeStoreErr(w, r, err)
 			return
 		}
@@ -236,7 +232,7 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 		}
 		list, hasMore, err := h.store.Export(ctx, after, limit)
 		if err != nil {
-			h.log.Error("export audit events", "request_id", apierr.RequestID(ctx), "err", err)
+			h.log.ErrorContext(ctx, "export audit events", "request_id", apierr.RequestID(ctx), "err", err)
 			writeStoreErr(w, r, err)
 			return
 		}

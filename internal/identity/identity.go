@@ -16,6 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/plat5dev/operator/internal/httpx"
 )
 
@@ -189,6 +192,7 @@ func (c *Client) get(ctx context.Context, path, requestID string, dst any) (int,
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Request-ID", requestID)
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	res, err := c.http.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrUnavailable, err)

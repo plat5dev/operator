@@ -57,32 +57,32 @@ func TestStoreWrites(t *testing.T) {
 	at := time.Now()
 
 	// No partition exists yet: the first intent makes its month.
-	created, err := s.CreateIntent(ctx, matched("r1", "op_1", "org_1", at))
-	if err != nil || !created {
-		t.Fatalf("created %v err %v", created, err)
+	created, seq, err := s.CreateIntent(ctx, matched("r1", "op_1", "org_1", at))
+	if err != nil || !created || seq != 0 {
+		t.Fatalf("created %v seq %d err %v", created, seq, err)
 	}
-	if created, err := s.CreateIntent(ctx, matched("r1", "op_2", "org_2", at.Add(time.Second))); err != nil || created {
-		t.Fatalf("retried intent: created %v err %v", created, err)
+	if created, seq, err := s.CreateIntent(ctx, matched("r1", "op_2", "org_2", at.Add(time.Second))); err != nil || created || seq != 0 {
+		t.Fatalf("retried intent: created %v seq %d err %v", created, seq, err)
 	}
 	path := "/nope"
 	unmatched := &Intent{RequestID: "r2", OccurredAt: at.UTC().Truncate(time.Millisecond),
 		Actor: Actor{Issuer: "https://idp.test", OperatorID: "op_1"}, Method: "GET",
 		Nodes: []Node{}, Params: map[string]string{}, Path: &path, IP: "10.0.0.1"}
-	if _, err := s.CreateIntent(ctx, unmatched); err != nil {
+	if _, _, err := s.CreateIntent(ctx, unmatched); err != nil {
 		t.Fatal(err)
 	}
 
 	status := 200
 	createdID := "01jbzc1c2d3e4f5g6h7j8k9m0n"
-	applied, err := s.ApplyOutcome(ctx, "r1", &Outcome{Outcome: OutcomeResponded, Status: &status,
+	applied, seq, err := s.ApplyOutcome(ctx, "r1", &Outcome{Outcome: OutcomeResponded, Status: &status,
 		ResponseBytes: 42, Details: json.RawMessage(`{"role":{"from":"a","to":"b"}}`), CreatedID: &createdID})
-	if err != nil || !applied {
-		t.Fatalf("applied %v err %v", applied, err)
+	if err != nil || !applied || seq <= 0 {
+		t.Fatalf("applied %v seq %d err %v", applied, seq, err)
 	}
-	if applied, err := s.ApplyOutcome(ctx, "r1", &Outcome{Outcome: OutcomeRejected, Status: &status}); err != nil || applied {
-		t.Fatalf("second outcome: applied %v err %v", applied, err)
+	if applied, seq2, err := s.ApplyOutcome(ctx, "r1", &Outcome{Outcome: OutcomeRejected, Status: &status}); err != nil || applied || seq2 != 0 {
+		t.Fatalf("second outcome: applied %v seq %d err %v", applied, seq2, err)
 	}
-	if _, err := s.ApplyOutcome(ctx, "r9", &Outcome{Outcome: OutcomeRejected, Status: &status}); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.ApplyOutcome(ctx, "r9", &Outcome{Outcome: OutcomeRejected, Status: &status}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("no intent: %v", err)
 	}
 
@@ -121,12 +121,12 @@ func TestStoreList(t *testing.T) {
 		if i == 3 {
 			in.ActingAs = &ActingAs{MemberID: "01jbyb0d1e2f3g4h5j6k7m8n9p", Type: "user"}
 		}
-		if _, err := s.CreateIntent(ctx, in); err != nil {
+		if _, _, err := s.CreateIntent(ctx, in); err != nil {
 			t.Fatal(err)
 		}
 	}
 	status, created := 201, "01jbx9x9b1c3d5e7f9g1h3j5k7"
-	if _, err := s.ApplyOutcome(ctx, "r2", &Outcome{Outcome: OutcomeResponded, Status: &status, CreatedID: &created}); err != nil {
+	if _, _, err := s.ApplyOutcome(ctx, "r2", &Outcome{Outcome: OutcomeResponded, Status: &status, CreatedID: &created}); err != nil {
 		t.Fatal(err)
 	}
 	ids := func(f Filter) ([]string, bool) {
@@ -198,12 +198,12 @@ func TestStorePartitionsAndStale(t *testing.T) {
 		}
 	}
 	for i, age := range []time.Duration{time.Minute, 20 * time.Minute, 2 * time.Hour, 30 * time.Hour} {
-		if _, err := s.CreateIntent(ctx, matched(fmt.Sprintf("p%d", i), "op_1", "org_1", now.Add(-age))); err != nil {
+		if _, _, err := s.CreateIntent(ctx, matched(fmt.Sprintf("p%d", i), "op_1", "org_1", now.Add(-age))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	status := 200
-	if _, err := s.ApplyOutcome(ctx, "p2", &Outcome{Outcome: OutcomeResponded, Status: &status}); err != nil {
+	if _, _, err := s.ApplyOutcome(ctx, "p2", &Outcome{Outcome: OutcomeResponded, Status: &status}); err != nil {
 		t.Fatal(err)
 	}
 	// p0 is too young to be stale, p2 has its outcome, p3 is past the 24-hour window.
@@ -218,10 +218,10 @@ func TestStoreExportCommitOrder(t *testing.T) {
 	ctx := context.Background()
 	base := time.Now().Add(-time.Minute).UTC().Truncate(time.Millisecond)
 
-	if _, err := s.CreateIntent(ctx, matched("slow", "op_1", "org_1", base)); err != nil {
+	if _, _, err := s.CreateIntent(ctx, matched("slow", "op_1", "org_1", base)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateIntent(ctx, matched("fast", "op_1", "org_1", base.Add(time.Second))); err != nil {
+	if _, _, err := s.CreateIntent(ctx, matched("fast", "op_1", "org_1", base.Add(time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	head, err := s.ExportHead(ctx)
@@ -234,24 +234,38 @@ func TestStoreExportCommitOrder(t *testing.T) {
 	}
 
 	status := 200
-	if _, err := s.ApplyOutcome(ctx, "fast", &Outcome{Outcome: OutcomeResponded, Status: &status}); err != nil {
-		t.Fatal(err)
+	applied, fastSeq, err := s.ApplyOutcome(ctx, "fast", &Outcome{Outcome: OutcomeResponded, Status: &status})
+	if err != nil || !applied || fastSeq <= 0 {
+		t.Fatalf("fast outcome: applied=%v seq=%d err=%v", applied, fastSeq, err)
 	}
-	if _, err := s.ApplyOutcome(ctx, "slow", &Outcome{Outcome: OutcomeResponded, Status: &status}); err != nil {
-		t.Fatal(err)
+	applied, slowSeq, err := s.ApplyOutcome(ctx, "slow", &Outcome{Outcome: OutcomeResponded, Status: &status})
+	if err != nil || !applied || slowSeq <= fastSeq {
+		t.Fatalf("slow outcome: applied=%v seq=%d fastSeq=%d err=%v", applied, slowSeq, fastSeq, err)
+	}
+	// Single-write finalized intent assigns a monotonic finalized_seq.
+	rej := matched("instant", "op_1", "org_1", base.Add(2*time.Second))
+	rejStatus := 404
+	zero := int64(0)
+	rej.Outcome = OutcomeRejected
+	rej.Status = &rejStatus
+	rej.ResponseBytes = &zero
+	created, instantSeq, err := s.CreateIntent(ctx, rej)
+	if err != nil || !created || instantSeq <= slowSeq {
+		t.Fatalf("instant intent: created=%v seq=%d slowSeq=%d err=%v", created, instantSeq, slowSeq, err)
 	}
 
 	p1, more1, err := s.Export(ctx, 0, 1)
-	if err != nil || !more1 || len(p1) != 1 || p1[0].RequestID != "fast" || p1[0].FinalizedSeq == nil {
+	if err != nil || !more1 || len(p1) != 1 || p1[0].RequestID != "fast" || p1[0].FinalizedSeq == nil || *p1[0].FinalizedSeq != fastSeq {
 		t.Fatalf("page 1: %v more=%v %+v", err, more1, p1)
 	}
 	c1 := *p1[0].FinalizedSeq
 	p2, more2, err := s.Export(ctx, c1, 10)
-	if err != nil || more2 || len(p2) != 1 || p2[0].RequestID != "slow" || p2[0].FinalizedSeq == nil || *p2[0].FinalizedSeq <= c1 {
+	if err != nil || more2 || len(p2) != 2 || p2[0].RequestID != "slow" || p2[1].RequestID != "instant" ||
+		p2[1].FinalizedSeq == nil || *p2[1].FinalizedSeq != instantSeq {
 		t.Fatalf("page 2: %v more=%v %+v c1=%d", err, more2, p2, c1)
 	}
 	head, err = s.ExportHead(ctx)
-	if err != nil || head != *p2[0].FinalizedSeq {
-		t.Fatalf("final head: %v head=%d want %d", err, head, *p2[0].FinalizedSeq)
+	if err != nil || head != instantSeq {
+		t.Fatalf("final head: %v head=%d want %d", err, head, instantSeq)
 	}
 }

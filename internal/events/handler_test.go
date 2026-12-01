@@ -20,46 +20,61 @@ import (
 
 // memStore keeps events in memory with the store's write rules.
 type memStore struct {
-	events       map[string]*Event
-	intentErr    error
-	outcomeErr   error
-	listErr      error
-	exportErr    error
-	exportHead   int64
-	exportEvents []*Event
-	exportMore   bool
-	exportAfter  int64
-	exportLimit  int
-	filter       Filter
+	events          map[string]*Event
+	intentErr       error
+	outcomeErr      error
+	listErr         error
+	exportErr       error
+	exportHead      int64
+	exportHeadCalls int
+	exportEvents    []*Event
+	exportMore      bool
+	exportAfter     int64
+	exportLimit     int
+	filter          Filter
 }
 
-func (m *memStore) CreateIntent(_ context.Context, in *Intent) (bool, error) {
+func (m *memStore) CreateIntent(_ context.Context, in *Intent) (bool, int64, error) {
 	if m.intentErr != nil {
-		return false, m.intentErr
+		return false, 0, m.intentErr
 	}
 	if m.events == nil {
 		m.events = map[string]*Event{}
 	}
 	if _, ok := m.events[in.RequestID]; ok {
-		return false, nil
+		return false, 0, nil
 	}
-	m.events[in.RequestID] = &Event{ID: newID(in.OccurredAt), Intent: *in, Outcome: OutcomePending}
-	return true, nil
+	e := &Event{ID: newID(in.OccurredAt), Intent: *in}
+	var seq int64
+	if e.Outcome == "" || e.Outcome == OutcomePending {
+		e.Outcome = OutcomePending
+	} else {
+		m.exportHead++
+		seq = m.exportHead
+		s := seq
+		e.FinalizedSeq = &s
+	}
+	m.events[in.RequestID] = e
+	return true, seq, nil
 }
 
-func (m *memStore) ApplyOutcome(_ context.Context, requestID string, out *Outcome) (bool, error) {
+func (m *memStore) ApplyOutcome(_ context.Context, requestID string, out *Outcome) (bool, int64, error) {
 	if m.outcomeErr != nil {
-		return false, m.outcomeErr
+		return false, 0, m.outcomeErr
 	}
 	e, ok := m.events[requestID]
 	if !ok {
-		return false, ErrNotFound
+		return false, 0, ErrNotFound
 	}
 	if e.Outcome != OutcomePending {
-		return false, nil
+		return false, 0, nil
 	}
-	e.Outcome, e.Status, e.ResponseBytes, e.Details = out.Outcome, out.Status, &out.ResponseBytes, out.Details
-	return true, nil
+	m.exportHead++
+	seq := m.exportHead
+	s := seq
+	e.FinalizedSeq = &s
+	e.Outcome, e.Status, e.ResponseBytes, e.Details, e.CreatedID = out.Outcome, out.Status, &out.ResponseBytes, out.Details, out.CreatedID
+	return true, seq, nil
 }
 
 func (m *memStore) List(_ context.Context, f Filter) ([]*Event, bool, error) {
@@ -72,6 +87,7 @@ func (m *memStore) List(_ context.Context, f Filter) ([]*Event, bool, error) {
 }
 
 func (m *memStore) ExportHead(_ context.Context) (int64, error) {
+	m.exportHeadCalls++
 	if m.exportErr != nil {
 		return 0, m.exportErr
 	}
@@ -262,9 +278,9 @@ func TestExport(t *testing.T) {
 				Method:     "GET",
 				Path:       &path,
 				IP:         "10.0.0.1",
+				Outcome:    OutcomeResponded,
+				Status:     &status,
 			},
-			Outcome: OutcomeResponded,
-			Status:  &status,
 		}},
 		exportHead: 7,
 		exportMore: true,
@@ -322,5 +338,78 @@ func TestExport(t *testing.T) {
 				t.Fatalf("want 422, got %d %s", w.Code, w.Body)
 			}
 		})
+	}
+}
+
+func TestSingleWriteFinalizedIntentAdvancesHead(t *testing.T) {
+	s := &memStore{}
+	h := NewHandler(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h.wait = 25 * time.Millisecond
+	h.now = func() time.Time { return now }
+	m := http.NewServeMux()
+	h.MountInternal(m)
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.ServeHTTP(w, r.WithContext(apierr.WithRequestID(r.Context(), "req")))
+	})
+
+	// Pending intent with outcome fields is rejected with 422.
+	badBody := string(intentJSON(t, map[string]any{"status": 404}))
+	if w := call(srv, "PUT", "/internal/events/bad1", badBody); w.Code != 422 {
+		t.Fatalf("pending with status: got %d, want 422", w.Code)
+	}
+
+	// Single-write finalized intent wakes a waiter on Head without calling ExportHead.
+	woke := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		woke <- h.Head().WaitPast(ctx, 0)
+	}()
+
+	finalBody := string(intentJSON(t, map[string]any{
+		"outcome":        "rejected",
+		"status":         404,
+		"response_bytes": 0,
+	}))
+	if w := call(srv, "PUT", "/internal/events/fin1", finalBody); w.Code != 201 {
+		t.Fatalf("single-write put: got %d %s", w.Code, w.Body)
+	}
+	if !<-woke {
+		t.Fatal("single-write finalized PUT did not advance Head")
+	}
+	if s.exportHeadCalls != 0 {
+		t.Fatalf("PutIntent called ExportHead %d times, want 0", s.exportHeadCalls)
+	}
+	e := s.events["fin1"]
+	if e == nil || e.Outcome != OutcomeRejected || e.Status == nil || *e.Status != 404 || e.FinalizedSeq == nil || *e.FinalizedSeq != 1 {
+		t.Fatalf("stored event = %+v", e)
+	}
+
+	// Retry is idempotent (200) and does not advance seq.
+	if w := call(srv, "PUT", "/internal/events/fin1", finalBody); w.Code != 200 {
+		t.Fatalf("retry single-write put: got %d", w.Code)
+	}
+	if s.exportHead != 1 {
+		t.Fatalf("retry advanced head to %d", s.exportHead)
+	}
+
+	// Two-step PUT + PATCH also advances Head without calling ExportHead.
+	if w := call(srv, "PUT", "/internal/events/two1", string(intentJSON(t, nil))); w.Code != 201 {
+		t.Fatalf("pending put: got %d", w.Code)
+	}
+	woke2 := make(chan bool, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		woke2 <- h.Head().WaitPast(ctx, 1)
+	}()
+	if w := call(srv, "PATCH", "/internal/events/two1", `{"outcome":"responded","status":200,"response_bytes":5}`); w.Code != 204 {
+		t.Fatalf("patch: got %d %s", w.Code, w.Body)
+	}
+	if !<-woke2 {
+		t.Fatal("PatchOutcome did not advance Head")
+	}
+	if s.exportHeadCalls != 0 {
+		t.Fatalf("PatchOutcome called ExportHead %d times, want 0", s.exportHeadCalls)
 	}
 }

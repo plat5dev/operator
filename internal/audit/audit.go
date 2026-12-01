@@ -388,7 +388,7 @@ func (w *Writer) WriteIntent(ctx context.Context, in *Intent) error {
 			break
 		}
 	}
-	w.log.Error("audit intent not written; not forwarding", "request_id", in.RequestID, "err", last)
+	w.log.ErrorContext(ctx, "audit intent not written; not forwarding", "request_id", in.RequestID, "err", last)
 	w.writes.Inc("intent", "failed")
 	w.duration.Observe(time.Since(start).Seconds(), "failed")
 	return ErrIntentNotWritten

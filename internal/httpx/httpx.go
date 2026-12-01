@@ -85,3 +85,15 @@ func (r *Recorder) Write(b []byte) (int, error) {
 }
 
 func (r *Recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// NormalizeMethod returns method if it is a standard HTTP method, or "OTHER".
+// Used for low-cardinality metric labels.
+func NormalizeMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}

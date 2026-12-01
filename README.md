@@ -37,7 +37,6 @@ Gateway API on `:5004` (`:5410` in dev compose), health and metrics on `:8004`. 
 | `internal/httpx/` | Shared HTTP transport, request ids, status/recorder helpers |
 | `internal/apierr/` | Plat5 error envelope |
 | `compose/` | Dev and prod compose |
-| `e2e/` | End-to-end tests against a running stack, opt-in |
 
 ## Tests
 
@@ -47,7 +46,7 @@ Store and role tests need Postgres and skip without it. Each makes its own datab
 OPERATOR_AUDIT_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable go test ./...
 ```
 
-The URL must be a superuser. End to end, against Plat5 and the dev stack: [`e2e/`](e2e/README.md).
+The URL must be a superuser.
 
 ## License
 

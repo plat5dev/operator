@@ -36,9 +36,13 @@ func loadConfig(cmd string, getenv func(string) string) (config, error) {
 	case "serve":
 		if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
 			errs = append(errs, errors.New("PORT must be a port number"))
+		} else {
+			c.Port = strconv.Itoa(p)
 		}
 		if p, err := strconv.Atoi(c.InternalPort); err != nil || p < 1 || p > 65535 {
 			errs = append(errs, errors.New("INTERNAL_PORT must be a port number"))
+		} else {
+			c.InternalPort = strconv.Itoa(p)
 		}
 	case "migrate":
 		if c.WriterRole == "" {

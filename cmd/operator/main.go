@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -102,29 +103,50 @@ func run() error {
 
 	registry := routes.NewRegistry(fileCfg)
 	var (
+		reloadMu     sync.Mutex
 		pollerURL    string
 		pollerCancel context.CancelFunc
+		pollerDone   chan struct{}
+		pollerGen    atomic.Uint64
 	)
-	startPoller := func(cpURL string) {
+	stopPoller := func() {
+		pollerGen.Add(1)
 		if pollerCancel != nil {
 			pollerCancel()
 			pollerCancel = nil
 		}
+		if pollerDone != nil {
+			<-pollerDone
+			pollerDone = nil
+		}
+	}
+	startPoller := func(cpURL string) {
+		stopPoller()
 		pollerURL = cpURL
+		registry.SetControlPlane(nil)
 		if cpURL == "" {
-			registry.SetControlPlane(nil)
 			return
 		}
+		gen := pollerGen.Add(1)
 		pCtx, pCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
 		pollerCancel = pCancel
-		poller := routes.NewControlPlanePoller(cpURL, nil, log, registry.SetControlPlane)
-		go poller.Run(pCtx)
+		pollerDone = done
+		poller := routes.NewControlPlanePoller(cpURL, nil, log, func(snap *routes.ControlPlaneSnapshot) {
+			if pollerGen.Load() == gen {
+				registry.SetControlPlane(snap)
+			}
+		})
+		go func() {
+			defer close(done)
+			poller.Run(pCtx)
+		}()
 	}
 	startPoller(fileCfg.ControlPlaneURL)
 	defer func() {
-		if pollerCancel != nil {
-			pollerCancel()
-		}
+		reloadMu.Lock()
+		stopPoller()
+		reloadMu.Unlock()
 	}()
 
 	gwCfg := gateway.Config{
@@ -148,7 +170,6 @@ func run() error {
 	}
 	gw := gateway.New(gwCfg)
 
-	var reloadMu sync.Mutex
 	currentIdentityURL := identityURL
 	reload := func() (int, error) {
 		reloadMu.Lock()
@@ -161,7 +182,6 @@ func run() error {
 		if err != nil {
 			return 0, err
 		}
-		registry.SetConfig(next)
 		verifier.SetPolicyClaims(next.PolicyClaims)
 		gw.SetAuthorizer(nextAuthz)
 		if nextIdentURL := resolveIdentityURL(next); nextIdentURL != currentIdentityURL {
@@ -172,6 +192,7 @@ func run() error {
 				gw.SetIdentity(nil)
 			}
 		}
+		registry.SetConfig(next)
 		if next.ControlPlaneURL != pollerURL {
 			startPoller(next.ControlPlaneURL)
 		}
@@ -281,11 +302,11 @@ func internalRoutes(v *auth.Verifier, reg *metrics.Registry, reload func() (int,
 		r = r.WithContext(apierr.WithRequestID(r.Context(), reqID))
 		n, err := reload()
 		if err != nil {
-			log.Error("config reload failed; keeping previous config", "request_id", reqID, "err", err)
+			log.ErrorContext(r.Context(), "config reload failed; keeping previous config", "request_id", reqID, "err", err)
 			apierr.ValidationMessage(w, r, err.Error())
 			return
 		}
-		log.Info("config reloaded", "request_id", reqID, "services", n)
+		log.InfoContext(r.Context(), "config reloaded", "request_id", reqID, "services", n)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "reloaded", "services": n})

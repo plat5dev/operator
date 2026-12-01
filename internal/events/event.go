@@ -68,16 +68,11 @@ type Outcome struct {
 	CreatedID     *string
 }
 
-// Event is one stored request. The outcome fields are empty while pending.
+// Event is one stored request. The outcome fields are empty/pending while pending.
 type Event struct {
 	ID           string
 	FinalizedSeq *int64
 	Intent
-	Outcome       string
-	Status        *int
-	ResponseBytes *int64
-	Details       json.RawMessage
-	CreatedID     *string
 }
 
 // Filter is one list query. Zero values do not filter.

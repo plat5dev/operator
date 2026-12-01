@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
@@ -268,28 +270,50 @@ func withRequest(next http.Handler, log *slog.Logger, httpRequests *metrics.Coun
 					apierr.Internal(rec, r)
 				}
 			}
-			route := r.Pattern
-			if route == "" || route == "/" {
-				route = r.Method + " " + r.URL.EscapedPath()
+			var matchedRoute string
+			if r.Pattern != "" && r.Pattern != "/" {
+				if _, p, ok := strings.Cut(r.Pattern, " "); ok {
+					matchedRoute = p
+				} else {
+					matchedRoute = r.Pattern
+				}
+			}
+			metricRoute := matchedRoute
+			if metricRoute == "" {
+				metricRoute = "unmatched"
+			}
+			logRoute := r.Pattern
+			if logRoute == "" || logRoute == "/" {
+				logRoute = r.Method + " " + r.URL.EscapedPath()
 			}
 			dur := time.Since(start)
 			if span != nil {
-				span.SetName(route)
-				span.SetAttributes(
-					attribute.String("http.route", route),
-					attribute.Int("http.response.status_code", rec.Status),
-				)
+				if matchedRoute != "" {
+					span.SetName(r.Method + " " + matchedRoute)
+					span.SetAttributes(attribute.String("http.route", matchedRoute))
+				} else {
+					span.SetName(r.Method)
+				}
+				if rec.Status != 0 {
+					span.SetAttributes(attribute.Int("http.response.status_code", rec.Status))
+				}
+				if rv != nil && rv != http.ErrAbortHandler {
+					span.SetStatus(codes.Error, "panic")
+				} else if rec.Status >= 500 {
+					span.SetStatus(codes.Error, http.StatusText(rec.Status))
+				}
 				span.End()
+				method := httpx.NormalizeMethod(r.Method)
 				if httpRequests != nil {
-					httpRequests.Inc(r.Method, route, strconv.Itoa(rec.Status))
+					httpRequests.Inc(method, metricRoute, strconv.Itoa(rec.Status))
 				}
 				if httpDuration != nil {
-					httpDuration.Observe(dur.Seconds(), r.Method, route)
+					httpDuration.Observe(dur.Seconds(), method, metricRoute)
 				}
 			}
 			quiet := isQuietPath && rec.Status < 500
 			if !quiet {
-				log.InfoContext(r.Context(), "request", "request_id", id, "route", route, "status", rec.Status,
+				log.InfoContext(r.Context(), "request", "request_id", id, "route", logRoute, "status", rec.Status,
 					"duration_ms", dur.Milliseconds())
 			}
 			if rv == http.ErrAbortHandler {

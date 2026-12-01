@@ -35,18 +35,19 @@ const eventColumns = `id, occurred_at, request_id, actor_issuer, actor_operator_
 	actor_client_id, acting_as_member_id, acting_as_type, reason, root_id, nodes, service, method, route,
 	params, path, ip, user_agent, outcome, status, response_bytes, details, created_id`
 
-// CreateIntent writes a pending event unless one exists for the request id. created is
-// false for a retry, which leaves the existing event as it is.
-func (s *Store) CreateIntent(ctx context.Context, in *Intent) (created bool, err error) {
+// CreateIntent writes an event unless one exists for the request id. created is
+// false for a retry, which leaves the existing event as it is. When in carries a final
+// outcome, seq is the assigned finalized_seq (0 for pending events or retries).
+func (s *Store) CreateIntent(ctx context.Context, in *Intent) (created bool, seq int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	params, err := json.Marshal(in.Params)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	nodes, err := json.Marshal(in.Nodes)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	nodeIDs := make([]string, len(in.Nodes))
 	for i, n := range in.Nodes {
@@ -86,31 +87,32 @@ func (s *Store) CreateIntent(ctx context.Context, in *Intent) (created bool, err
 	if isNoPartition(err) {
 		// Maintenance runs ahead of the clock; this is a boot or skew race.
 		if err := s.ensurePartition(ctx, in.OccurredAt); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		tag, err = insert()
 	}
 	if err != nil {
-		return false, fmt.Errorf("create intent: %w", err)
+		return false, 0, fmt.Errorf("create intent: %w", err)
 	}
-	return tag.RowsAffected() == 1, nil
+	return tag.RowsAffected() == 1, 0, nil
 }
 
-func (s *Store) createFinal(ctx context.Context, in *Intent, params, nodes []byte, nodeIDs []string, actingAs, memberType *string) (bool, error) {
+func (s *Store) createFinal(ctx context.Context, in *Intent, params, nodes []byte, nodeIDs []string, actingAs, memberType *string) (bool, int64, error) {
 	var details any
 	if in.Details != nil {
 		details = string(in.Details)
 	}
-	execTx := func() (bool, error) {
+	execTx := func() (bool, int64, error) {
 		tx, err := s.pool.Begin(ctx)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		defer tx.Rollback(ctx)
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		tag, err := tx.Exec(ctx, `
+		var seq int64
+		err = tx.QueryRow(ctx, `
 			INSERT INTO audit_events (id, occurred_at, request_id, actor_issuer, actor_operator_id,
 				actor_email, actor_client_id, acting_as_member_id, acting_as_type, reason, root_id, nodes,
 				node_ids, service, method, route, params, path, ip, user_agent,
@@ -126,34 +128,39 @@ func (s *Store) createFinal(ctx context.Context, in *Intent, params, nodes []byt
 				  AND occurred_at <= $2::timestamptz + interval '1 day'
 			)
 			ON CONFLICT DO NOTHING
+			RETURNING finalized_seq
 		`, newID(in.OccurredAt), in.OccurredAt, in.RequestID, in.Actor.Issuer, in.Actor.OperatorID,
 			in.Actor.Email, in.Actor.ClientID, actingAs, memberType, in.Reason, in.RootID, string(nodes), nodeIDs,
 			in.Service, in.Method, in.Route, string(params), in.Path, in.IP, in.UserAgent,
-			in.Outcome, in.Status, in.ResponseBytes, details, in.CreatedID)
+			in.Outcome, in.Status, in.ResponseBytes, details, in.CreatedID).Scan(&seq)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, 0, nil
+		}
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if err := tx.Commit(ctx); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		return tag.RowsAffected() == 1, nil
+		return true, seq, nil
 	}
-	created, err := execTx()
+	created, seq, err := execTx()
 	if isNoPartition(err) {
 		if err := s.ensurePartition(ctx, in.OccurredAt); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		created, err = execTx()
+		created, seq, err = execTx()
 	}
 	if err != nil {
-		return false, fmt.Errorf("create intent: %w", err)
+		return false, 0, fmt.Errorf("create intent: %w", err)
 	}
-	return created, nil
+	return created, seq, nil
 }
 
 // ApplyOutcome moves a pending event to its outcome. applied is false when the event
 // was already final; it is left unchanged. ErrNotFound means there is no event.
-func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (applied bool, err error) {
+// When applied is true, seq is the assigned finalized_seq.
+func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (applied bool, seq int64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	var details any
@@ -168,26 +175,27 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("apply outcome: %w", err)
+		return false, 0, fmt.Errorf("apply outcome: %w", err)
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('audit.export_seq'))`); err != nil {
-		return false, fmt.Errorf("apply outcome: %w", err)
+		return false, 0, fmt.Errorf("apply outcome: %w", err)
 	}
-	tag, err := tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE audit_events
 		SET outcome = $2, status = $3, response_bytes = $4, details = $5::jsonb, created_id = $6,
 			finalized_seq = nextval('export_seq')
 		WHERE request_id = $1`+occurredCond+` AND outcome = 'pending'
-	`, updateArgs...)
-	if err != nil {
-		return false, fmt.Errorf("apply outcome: %w", err)
-	}
-	if tag.RowsAffected() > 0 {
+		RETURNING finalized_seq
+	`, updateArgs...).Scan(&seq)
+	if err == nil {
 		if err := tx.Commit(ctx); err != nil {
-			return false, fmt.Errorf("apply outcome: %w", err)
+			return false, 0, fmt.Errorf("apply outcome: %w", err)
 		}
-		return true, nil
+		return true, seq, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, fmt.Errorf("apply outcome: %w", err)
 	}
 	var exists bool
 	existsArgs := []any{requestID}
@@ -199,12 +207,12 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	if err := tx.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM audit_events WHERE request_id = $1`+existsCond+`)`, existsArgs...,
 	).Scan(&exists); err != nil {
-		return false, fmt.Errorf("apply outcome: %w", err)
+		return false, 0, fmt.Errorf("apply outcome: %w", err)
 	}
 	if !exists {
-		return false, ErrNotFound
+		return false, 0, ErrNotFound
 	}
-	return false, nil
+	return false, 0, nil
 }
 
 // List returns one page of events, newest first, and whether more follow.
@@ -303,11 +311,24 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 }
 
 // ExportHead returns the current export_seq head (0 before any event has finalized).
+// It acquires the shared advisory lock for export_seq inside a read transaction so
+// uncommitted sequence advances are never observed.
 func (s *Store) ExportHead(ctx context.Context) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return 0, fmt.Errorf("export head: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('audit.export_seq'))`); err != nil {
+		return 0, fmt.Errorf("export head: %w", err)
+	}
 	var head int64
-	if err := s.pool.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM export_seq`).Scan(&head); err != nil {
+		return 0, fmt.Errorf("export head: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("export head: %w", err)
 	}
 	return head, nil

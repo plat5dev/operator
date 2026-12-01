@@ -100,7 +100,7 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 				results[i] = accessRouteResult{Allowed: false}
 				continue
 			}
-			g.log.Error("identity unavailable during /access/routes", "request_id", reqID, "err", res.err)
+			g.log.ErrorContext(r.Context(), "identity unavailable during /access/routes", "request_id", reqID, "err", res.err)
 			apierr.Unavailable(w, r)
 			return
 		}
@@ -126,7 +126,7 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 				"request_id": reqID,
 			}, batchItems)
 			if err != nil {
-				g.log.Error("authorizer unavailable during /access/routes", "request_id", reqID, "err", err)
+				g.log.ErrorContext(r.Context(), "authorizer unavailable during /access/routes", "request_id", reqID, "err", err)
 				apierr.Unavailable(w, r)
 				return
 			}

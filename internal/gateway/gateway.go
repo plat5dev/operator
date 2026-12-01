@@ -21,6 +21,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
@@ -287,14 +288,14 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 				if len(details) > 0 {
 					var ok bool
 					if st.Details, ok = audit.ParseDetails(details); !ok {
-						g.log.Warn("ignoring audit details that are not one ASCII JSON object within 4096 bytes",
+						g.log.WarnContext(res.Request.Context(), "ignoring audit details that are not one ASCII JSON object within 4096 bytes",
 							"request_id", id, "service", f.res.Service)
 					}
 				}
 				if len(created) > 0 {
 					var ok bool
 					if st.CreatedID, ok = audit.ParseCreated(created); !ok {
-						g.log.Warn("ignoring an audit created id that is not one path segment of ASCII within 128 bytes",
+						g.log.WarnContext(res.Request.Context(), "ignoring an audit created id that is not one path segment of ASCII within 128 bytes",
 							"request_id", id, "service", f.res.Service)
 					}
 				}
@@ -309,7 +310,7 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 				return
 			}
 			f := r.Context().Value(forwardKey{}).(*forward)
-			g.log.Warn("upstream failed", "request_id", apierr.RequestID(r.Context()), "service", f.res.Service, "err", err)
+			g.log.WarnContext(r.Context(), "upstream failed", "request_id", apierr.RequestID(r.Context()), "service", f.res.Service, "err", err)
 			apierr.BadGateway(w, r)
 		},
 	}
@@ -434,7 +435,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		rv := recover()
 		if rv != nil && rv != http.ErrAbortHandler {
-			g.log.Error("panic", "request_id", id, "panic", rv)
+			g.log.ErrorContext(r.Context(), "panic", "request_id", id, "panic", rv)
 			if rec.Status == 0 {
 				apierr.Internal(w, r)
 			}
@@ -442,20 +443,34 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if state != nil {
 			g.audit.SendOutcome(id, audit.OutcomeFor(state, rec.Status, rec.Bytes))
 		}
-		routeLabel := "unmatched"
+		var matchedRoute string
 		if r.URL.EscapedPath() == "/access/routes" {
-			routeLabel = "/access/routes"
+			matchedRoute = "/access/routes"
 		} else if match != nil && match.Route != "" {
-			routeLabel = "/services/" + match.Service + match.Route
+			matchedRoute = "/services/" + match.Service + match.Route
+		}
+		routeLabel := matchedRoute
+		if routeLabel == "" {
+			routeLabel = "unmatched"
 		}
 		dur := time.Since(start)
-		g.httpRequests.Inc(r.Method, routeLabel, strconv.Itoa(rec.Status))
-		g.httpDuration.Observe(dur.Seconds(), r.Method, routeLabel)
-		span.SetName(r.Method + " " + routeLabel)
-		span.SetAttributes(
-			attribute.String("http.route", routeLabel),
-			attribute.Int("http.response.status_code", rec.Status),
-		)
+		method := httpx.NormalizeMethod(r.Method)
+		g.httpRequests.Inc(method, routeLabel, strconv.Itoa(rec.Status))
+		g.httpDuration.Observe(dur.Seconds(), method, routeLabel)
+		if matchedRoute != "" {
+			span.SetName(r.Method + " " + matchedRoute)
+			span.SetAttributes(attribute.String("http.route", matchedRoute))
+		} else {
+			span.SetName(r.Method)
+		}
+		if rec.Status != 0 {
+			span.SetAttributes(attribute.Int("http.response.status_code", rec.Status))
+		}
+		if rv != nil && rv != http.ErrAbortHandler {
+			span.SetStatus(codes.Error, "panic")
+		} else if rec.Status >= 500 {
+			span.SetStatus(codes.Error, http.StatusText(rec.Status))
+		}
 		span.End()
 		g.logRequest(r, id, op, match, asMember, reason, res, rec.Status, dur)
 		if rv == http.ErrAbortHandler {
@@ -584,7 +599,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		authzReq := buildAuthZENRequest(op, match, r.Method, res, asMember, reason, ip, id)
 		decision, err := authz.Evaluate(r.Context(), authzReq)
 		if err != nil {
-			g.log.Error("authorizer unavailable", "request_id", id, "service", match.Service, "err", err)
+			g.log.ErrorContext(r.Context(), "authorizer unavailable", "request_id", id, "service", match.Service, "err", err)
 			apierr.Unavailable(w, r)
 			return
 		}

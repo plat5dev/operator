@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/plat5dev/operator/internal/metrics"
+	"github.com/plat5dev/operator/internal/routes"
 )
 
 func env(m map[string]string) func(string) string {
@@ -83,21 +86,28 @@ func TestConfigOrigins(t *testing.T) {
 
 func TestConfigErrors(t *testing.T) {
 	cases := map[string]map[string]string{
-		"no issuer":           {"AUTH_ISSUER": ""},
+		"no issuer":                   {"AUTH_ISSUER": ""},
 		"non-url issuer without jwks": {"AUTH_ISSUER": "not-a-url", "AUTH_JWKS_URI": ""},
-		"bad jwks":            {"AUTH_JWKS_URI": "dex/keys"},
-		"no audience":         {"AUTH_ALLOWED_AUDIENCES": " , "},
-		"wildcard origin":     {"CORS_ALLOWED_ORIGINS": "*"},
-		"origin path":         {"CORS_ALLOWED_ORIGINS": "https://a.test/app"},
-		"bad trusted proxies": {"TRUSTED_PROXIES": "not-an-ip"},
-		"bad port":            {"INTERNAL_PORT": "http"},
-		"bad timeout":         {"UPSTREAM_TIMEOUT": "0s"},
-		"bad identity url":    {"IDENTITY_URL": "identity:3000"},
-		"no audit url":        {"AUDIT_URL": ""},
-		"bad audit url":       {"AUDIT_URL": "operator-audit:8005"},
-		"audit enabled no":    {"AUDIT_ENABLED": "no"},
-		"orphan kid":          {"UPSTREAM_SIGNING_KEY_ID": "k-1"},
-		"bad signing key":     {"UPSTREAM_SIGNING_KEY": "not-valid"},
+		"issuer with query":           {"AUTH_ISSUER": "https://idp.test?foo=bar", "AUTH_JWKS_URI": ""},
+		"issuer with fragment":        {"AUTH_ISSUER": "https://idp.test#frag", "AUTH_JWKS_URI": ""},
+		"issuer with userinfo":        {"AUTH_ISSUER": "https://user:pass@idp.test", "AUTH_JWKS_URI": ""},
+		"issuer with query and jwks":  {"AUTH_ISSUER": "https://idp.test?foo=bar"},
+		"bad jwks":                    {"AUTH_JWKS_URI": "dex/keys"},
+		"no audience":                 {"AUTH_ALLOWED_AUDIENCES": " , "},
+		"wildcard origin":             {"CORS_ALLOWED_ORIGINS": "*"},
+		"origin path":                 {"CORS_ALLOWED_ORIGINS": "https://a.test/app"},
+		"bad trusted proxies":         {"TRUSTED_PROXIES": "not-an-ip"},
+		"bad port":                    {"INTERNAL_PORT": "http"},
+		"port zero":                   {"PORT": "0"},
+		"port too high":               {"PORT": "65536"},
+		"internal port negative":      {"INTERNAL_PORT": "-1"},
+		"bad timeout":                 {"UPSTREAM_TIMEOUT": "0s"},
+		"bad identity url":            {"IDENTITY_URL": "identity:3000"},
+		"no audit url":                {"AUDIT_URL": ""},
+		"bad audit url":               {"AUDIT_URL": "operator-audit:8005"},
+		"audit enabled no":            {"AUDIT_ENABLED": "no"},
+		"orphan kid":                  {"UPSTREAM_SIGNING_KEY_ID": "k-1"},
+		"bad signing key":             {"UPSTREAM_SIGNING_KEY": "not-valid"},
 		"bad signing kid": {
 			"UPSTREAM_SIGNING_KEY":    base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, ed25519.SeedSize)),
 			"UPSTREAM_SIGNING_KEY_ID": "bad kid",
@@ -133,5 +143,35 @@ func TestConfigSigning(t *testing.T) {
 	}
 	if c.Signer == nil || c.Signer.KID() != "op-2026" {
 		t.Fatalf("unexpected kid: %+v", c.Signer)
+	}
+}
+
+func TestConfigPortCanonicalization(t *testing.T) {
+	m := base()
+	m["PORT"] = "05004"
+	m["INTERNAL_PORT"] = "+8004"
+	c, err := loadConfig(env(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Port != "5004" || c.InternalPort != "8004" {
+		t.Fatalf("ports = %q / %q, want 5004 / 8004", c.Port, c.InternalPort)
+	}
+}
+
+func TestBuildAuthorizerReloadReusesMetrics(t *testing.T) {
+	reg := metrics.NewRegistry()
+	cfg := routes.AuthorizerConfig{
+		Mode:    routes.AuthorizerModeAuthZEN,
+		URL:     "http://pdp.internal:8080",
+		Timeout: time.Second,
+	}
+	a1, err := buildAuthorizer(cfg, reg, env(nil))
+	if err != nil || a1 == nil {
+		t.Fatalf("first buildAuthorizer: %v, %v", a1, err)
+	}
+	a2, err := buildAuthorizer(cfg, reg, env(nil))
+	if err != nil || a2 == nil {
+		t.Fatalf("second buildAuthorizer: %v, %v", a2, err)
 	}
 }

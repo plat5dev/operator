@@ -297,6 +297,19 @@ func ParseIntent(requestID string, body []byte, now time.Time) (*Intent, error) 
 				in.CreatedID = req.CreatedID
 			}
 		}
+	} else {
+		if req.Status != nil {
+			bad.add("status")
+		}
+		if req.ResponseBytes != nil {
+			bad.add("response_bytes")
+		}
+		if !isNull(req.Details) {
+			bad.add("details")
+		}
+		if req.CreatedID != nil {
+			bad.add("created_id")
+		}
 	}
 
 	if err := bad.err(); err != nil {

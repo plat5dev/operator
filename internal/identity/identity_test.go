@@ -9,6 +9,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Ids as Plat5 has them: lowercase ULIDs.
@@ -204,5 +208,35 @@ func TestUnavailable(t *testing.T) {
 	srv.Close()
 	if _, err := c.Chain(ctx, orgID, "req-1"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("down: %v", err)
+	}
+}
+
+func TestTraceContextPropagation(t *testing.T) {
+	prev := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
+
+	var gotTraceparent string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTraceparent = r.Header.Get("traceparent")
+		_ = json.NewEncoder(w).Encode(node(orgID, "organization", nil))
+	}))
+	defer srv.Close()
+
+	tid, _ := trace.TraceIDFromHex("0af7651916cd43dd8448eb211c80319c")
+	sid, _ := trace.SpanIDFromHex("b7ad6b7169203331")
+	ctx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    tid,
+		SpanID:     sid,
+		TraceFlags: trace.FlagsSampled,
+	}))
+
+	c := New(srv.URL, nil)
+	if _, err := c.Chain(ctx, orgID, "req-1"); err != nil {
+		t.Fatal(err)
+	}
+	want := "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+	if gotTraceparent != want {
+		t.Fatalf("traceparent = %q, want %q", gotTraceparent, want)
 	}
 }

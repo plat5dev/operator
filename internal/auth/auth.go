@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,8 @@ const (
 	leeway          = 60 * time.Second
 	refetchInterval = 30 * time.Second
 	refreshInterval = 15 * time.Minute
+	discoveryTTL    = time.Hour
+	refreshTimeout  = 10 * time.Second
 	maxJWKSBytes    = 1 << 20
 )
 
@@ -77,8 +80,10 @@ type Verifier struct {
 	keysMu sync.RWMutex
 	keys   map[string]jose.JSONWebKey
 
-	fetchMu     sync.Mutex
-	lastAttempt time.Time
+	fetchMu           sync.Mutex
+	lastAttempt       time.Time
+	discoveredJWKSURI string
+	discoveredAt      time.Time
 }
 
 func New(cfg Config, log *slog.Logger) *Verifier {
@@ -88,8 +93,19 @@ func New(cfg Config, log *slog.Logger) *Verifier {
 	if cfg.EmailClaim == "" {
 		cfg.EmailClaim = "email"
 	}
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Transport: httpx.NewTransport(0), Timeout: 10 * time.Second}
+		cfg.Client = &http.Client{
+			Transport:     httpx.NewTransport(0),
+			Timeout:       10 * time.Second,
+			CheckRedirect: refuseRedirect,
+		}
+	} else if cfg.Client.CheckRedirect == nil {
+		c := *cfg.Client
+		c.CheckRedirect = refuseRedirect
+		cfg.Client = &c
 	}
 	v := &Verifier{cfg: cfg, log: log, now: time.Now}
 	v.SetPolicyClaims(cfg.PolicyClaims)
@@ -141,6 +157,8 @@ func (v *Verifier) Refresh(ctx context.Context) error {
 }
 
 func (v *Verifier) refresh(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	v.lastAttempt = v.now()
 	keys, err := v.fetch(ctx)
 	if err != nil {
@@ -154,14 +172,30 @@ func (v *Verifier) refresh(ctx context.Context) error {
 }
 
 func (v *Verifier) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error) {
-	jwksURI := v.cfg.JWKSURI
-	if jwksURI == "" {
-		var err error
-		jwksURI, err = v.discoverJWKSURI(ctx)
-		if err != nil {
-			return nil, err
-		}
+	if v.cfg.JWKSURI != "" {
+		return v.fetchJWKS(ctx, v.cfg.JWKSURI)
 	}
+	if v.discoveredJWKSURI != "" && v.now().Sub(v.discoveredAt) < discoveryTTL {
+		keys, err := v.fetchJWKS(ctx, v.discoveredJWKSURI)
+		if err == nil {
+			return keys, nil
+		}
+		v.discoveredJWKSURI = ""
+	}
+	jwksURI, err := v.discoverJWKSURI(ctx)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := v.fetchJWKS(ctx, jwksURI)
+	if err != nil {
+		return nil, err
+	}
+	v.discoveredJWKSURI = jwksURI
+	v.discoveredAt = v.now()
+	return keys, nil
+}
+
+func (v *Verifier) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jose.JSONWebKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return nil, err
@@ -206,24 +240,31 @@ func (v *Verifier) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error
 // discoverJWKSURI resolves jwks_uri via OIDC Discovery, falling back to RFC 8414
 // OAuth Authorization Server Metadata (matching Plat5 gateway).
 func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
-	base := strings.TrimRight(v.cfg.Issuer, "/")
-	endpoints := []string{
-		base + "/.well-known/openid-configuration",
-		base + "/.well-known/oauth-authorization-server",
+	issuerURL, err := url.Parse(v.cfg.Issuer)
+	if err != nil || (issuerURL.Scheme != "http" && issuerURL.Scheme != "https") ||
+		issuerURL.Host == "" || issuerURL.RawQuery != "" || issuerURL.Fragment != "" || issuerURL.User != nil {
+		return "", errors.New("jwks discovery failed: invalid issuer URL")
 	}
-	var lastErr error
+	origin := issuerURL.Scheme + "://" + issuerURL.Host
+	path := strings.TrimRight(issuerURL.EscapedPath(), "/")
+	endpoints := []string{
+		origin + path + "/.well-known/openid-configuration",
+		origin + "/.well-known/oauth-authorization-server" + path,
+	}
+	var errs []error
 	for _, ep := range endpoints {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep, nil)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		res, err := v.cfg.Client.Do(req)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, fmt.Errorf("discover %s: %w", ep, err))
 			continue
 		}
 		var doc struct {
+			Issuer  string `json:"issuer"`
 			JWKSURI string `json:"jwks_uri"`
 		}
 		status := res.StatusCode
@@ -234,16 +275,34 @@ func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
 			err = fmt.Errorf("status %d", status)
 		}
 		_ = res.Body.Close()
-		if err == nil && strings.TrimSpace(doc.JWKSURI) != "" {
-			return strings.TrimSpace(doc.JWKSURI), nil
-		}
 		if err != nil {
-			lastErr = fmt.Errorf("discover %s: %w", ep, err)
-		} else {
-			lastErr = fmt.Errorf("discover %s: missing jwks_uri", ep)
+			errs = append(errs, fmt.Errorf("discover %s: %w", ep, err))
+			continue
 		}
+		if doc.Issuer != v.cfg.Issuer {
+			return "", fmt.Errorf("jwks discovery failed: discover %s: issuer mismatch %q", ep, doc.Issuer)
+		}
+		jwksURI := strings.TrimSpace(doc.JWKSURI)
+		if err := validateJWKSURI(jwksURI, issuerURL.Scheme); err != nil {
+			return "", fmt.Errorf("jwks discovery failed: discover %s: %w", ep, err)
+		}
+		return jwksURI, nil
 	}
-	return "", fmt.Errorf("jwks discovery failed: %w", lastErr)
+	return "", fmt.Errorf("jwks discovery failed: %w", errors.Join(errs...))
+}
+
+func validateJWKSURI(raw, issuerScheme string) error {
+	if raw == "" {
+		return errors.New("missing jwks_uri")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return errors.New("invalid jwks_uri")
+	}
+	if issuerScheme == "https" && u.Scheme != "https" {
+		return errors.New("jwks_uri must use https when issuer is https")
+	}
+	return nil
 }
 
 func (v *Verifier) lookup(kid string) (jose.JSONWebKey, bool) {
@@ -267,7 +326,7 @@ func (v *Verifier) key(ctx context.Context, kid string) (jose.JSONWebKey, bool) 
 		return jose.JSONWebKey{}, false
 	}
 	if err := v.refresh(context.WithoutCancel(ctx)); err != nil {
-		v.log.Warn("jwks refetch for unknown kid failed", "err", err)
+		v.log.WarnContext(ctx, "jwks refetch for unknown kid failed", "err", err)
 	}
 	return v.lookup(kid)
 }

@@ -98,6 +98,51 @@ func TestParseIntent(t *testing.T) {
 	if unlisted.Route != nil || *unlisted.Service != "api" || *unlisted.Path != "/internal/debug" || *unlisted.Reason != "ZD-4821" {
 		t.Fatalf("%+v", unlisted)
 	}
+
+	// Single-write finalized intent (e.g. immediate rejection).
+	finalRej, err := ParseIntent("req3", intentJSON(t, map[string]any{
+		"outcome":        "rejected",
+		"status":         404,
+		"response_bytes": 0,
+		"details":        map[string]any{"policy_reason": "denied"},
+	}), now)
+	if err != nil {
+		t.Fatalf("final rejected intent: %v", err)
+	}
+	if finalRej.Outcome != OutcomeRejected || finalRej.Status == nil || *finalRej.Status != 404 ||
+		finalRej.ResponseBytes == nil || *finalRej.ResponseBytes != 0 || string(finalRej.Details) != `{"policy_reason":"denied"}` {
+		t.Fatalf("final rejected = %+v", finalRej)
+	}
+
+	// Single-write finalized intent defaults omitted response_bytes to 0.
+	finalDefaultBytes, err := ParseIntent("req4", intentJSON(t, map[string]any{
+		"outcome":    "responded",
+		"status":     201,
+		"created_id": "01jbx9x9b1c3d5e7f9g1h3j5k7",
+	}), now)
+	if err != nil {
+		t.Fatalf("final responded intent: %v", err)
+	}
+	if finalDefaultBytes.Outcome != OutcomeResponded || *finalDefaultBytes.Status != 201 ||
+		finalDefaultBytes.ResponseBytes == nil || *finalDefaultBytes.ResponseBytes != 0 ||
+		finalDefaultBytes.CreatedID == nil || *finalDefaultBytes.CreatedID != "01jbx9x9b1c3d5e7f9g1h3j5k7" {
+		t.Fatalf("final responded = %+v", finalDefaultBytes)
+	}
+
+	// Pending intent with explicit nulls for outcome fields is accepted.
+	pendingNulls, err := ParseIntent("req5", intentJSON(t, map[string]any{
+		"outcome":        "pending",
+		"status":         nil,
+		"response_bytes": nil,
+		"details":        nil,
+		"created_id":     nil,
+	}), now)
+	if err != nil {
+		t.Fatalf("pending with nulls: %v", err)
+	}
+	if pendingNulls.Outcome != "" || pendingNulls.Status != nil || pendingNulls.ResponseBytes != nil {
+		t.Fatalf("pending = %+v", pendingNulls)
+	}
 }
 
 func TestParseIntentInvalid(t *testing.T) {
@@ -139,6 +184,20 @@ func TestParseIntentInvalid(t *testing.T) {
 		{"no ip", "r", map[string]any{"ip": nil}, "ip"},
 		{"user agent too long", "r", map[string]any{"user_agent": strings.Repeat("é", maxUserAgentLen+1)}, "user_agent"},
 		{"wrong type", "r", map[string]any{"method": 7}, "method"},
+		{"omitted outcome with status", "r", map[string]any{"status": 404}, "status"},
+		{"omitted outcome with response_bytes", "r", map[string]any{"response_bytes": 0}, "response_bytes"},
+		{"omitted outcome with details", "r", map[string]any{"details": map[string]any{"a": 1}}, "details"},
+		{"omitted outcome with created_id", "r", map[string]any{"created_id": "01jbx9x9b1c3d5e7f9g1h3j5k7"}, "created_id"},
+		{"pending outcome with status", "r", map[string]any{"outcome": "pending", "status": 200}, "status"},
+		{"pending outcome with response_bytes", "r", map[string]any{"outcome": "pending", "response_bytes": 10}, "response_bytes"},
+		{"pending outcome with details", "r", map[string]any{"outcome": "pending", "details": map[string]any{"a": 1}}, "details"},
+		{"pending outcome with created_id", "r", map[string]any{"outcome": "pending", "created_id": "01jbx9x9b1c3d5e7f9g1h3j5k7"}, "created_id"},
+		{"unknown outcome", "r", map[string]any{"outcome": "done", "status": 200}, "outcome"},
+		{"responded missing status", "r", map[string]any{"outcome": "responded"}, "status"},
+		{"rejected bad status", "r", map[string]any{"outcome": "rejected", "status": 99}, "status"},
+		{"rejected negative bytes", "r", map[string]any{"outcome": "rejected", "status": 400, "response_bytes": -1}, "response_bytes"},
+		{"no_response with details", "r", map[string]any{"outcome": "no_response", "status": 502, "details": map[string]any{"a": 1}}, "details"},
+		{"rejected with created_id", "r", map[string]any{"outcome": "rejected", "status": 400, "created_id": "01jbx9x9b1c3d5e7f9g1h3j5k7"}, "created_id"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

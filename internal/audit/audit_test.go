@@ -112,7 +112,7 @@ func TestIntentWire(t *testing.T) {
 	if v, ok := actor["email"]; !ok || v != nil {
 		t.Fatalf("email = %v", v)
 	}
-	if got := scrape(reg); !strings.Contains(got, `operator_audit_writes_total{write="intent",result="ok"} 1`) {
+	if got := scrape(reg); !strings.Contains(got, `operator_audit_writes_total{result="ok",write="intent"} 1`) {
 		t.Fatal(got)
 	}
 }

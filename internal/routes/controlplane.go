@@ -85,6 +85,9 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 		case snap != nil:
 			backoff = time.Second
 			after = snap.Revision
+			if ctx.Err() != nil {
+				return
+			}
 			p.onSnapshot(snap)
 			p.log.Info("control-plane snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
 		}

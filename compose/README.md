@@ -53,8 +53,6 @@ op -H "X-Plat5-As-Member: $DANA" http://localhost:5410/services/echo/nodes/$PROJ
 op "http://localhost:5410/services/operator-audit/operator-audit-events?node_id=$ORG" | jq
 ```
 
-The end-to-end tests run against this stack: [`e2e/`](../e2e/README.md).
-
 ## Prod
 
 ```bash

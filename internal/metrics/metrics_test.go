@@ -61,3 +61,37 @@ func TestLabelCountMismatchPanics(t *testing.T) {
 	}()
 	NewRegistry().Counter("c", "c", "a").Inc()
 }
+
+func TestDuplicateRegistrationReusesCollector(t *testing.T) {
+	r := NewRegistry()
+
+	c1 := r.Counter("reloaded_total", "Reloaded counter.", "decision")
+	c1.Inc("allow")
+	c2 := r.Counter("reloaded_total", "Reloaded counter.", "decision")
+	c2.Inc("allow")
+
+	if got := c1.Value("allow"); got != 2 {
+		t.Fatalf("c1 value = %v, want 2", got)
+	}
+	if got := c2.Value("allow"); got != 2 {
+		t.Fatalf("c2 value = %v, want 2", got)
+	}
+
+	h1 := r.Histogram("reloaded_duration_seconds", "Reloaded histogram.", []float64{0.1, 1}, "decision")
+	h1.Observe(0.05, "allow")
+	h2 := r.Histogram("reloaded_duration_seconds", "Reloaded histogram.", []float64{0.1, 1}, "decision")
+	h2.Observe(0.5, "allow")
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	body := w.Body.String()
+	for _, want := range []string{
+		`reloaded_total{decision="allow"} 2`,
+		`reloaded_duration_seconds_count{decision="allow"} 2`,
+		`reloaded_duration_seconds_sum{decision="allow"} 0.55`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q in:\n%s", want, body)
+		}
+	}
+}

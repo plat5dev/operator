@@ -12,7 +12,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,4 +395,223 @@ func TestUnknownKidRefetchIgnoresRequestCancel(t *testing.T) {
 	if p.count() != 2 {
 		t.Fatalf("hits = %d, want 2", p.count())
 	}
+}
+
+func TestDiscoverOIDCAndCaching(t *testing.T) {
+	key := rsaKey(t, "k1")
+	var discHits, jwksHits, jwksV2Hits atomic.Int64
+	var useV2 atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			discHits.Add(1)
+			jwksPath := "/keys"
+			if useV2.Load() {
+				jwksPath = "/keys-v2"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   srv.URL,
+				"jwks_uri": srv.URL + jwksPath,
+			})
+		case "/keys":
+			jwksHits.Add(1)
+			if useV2.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public()}})
+		case "/keys-v2":
+			jwksV2Hits.Add(1)
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public()}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	v := New(Config{Issuer: srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial discovery refresh: %v", err)
+	}
+	if discHits.Load() != 1 || jwksHits.Load() != 1 {
+		t.Fatalf("initial hits: disc=%d jwks=%d", discHits.Load(), jwksHits.Load())
+	}
+
+	// Second refresh uses cached jwks_uri without re-discovering.
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("cached refresh: %v", err)
+	}
+	if discHits.Load() != 1 || jwksHits.Load() != 2 {
+		t.Fatalf("cached hits: disc=%d jwks=%d", discHits.Load(), jwksHits.Load())
+	}
+
+	// If cached jwks_uri fails, verifier re-discovers and fetches the new jwks_uri.
+	useV2.Store(true)
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("rediscovery refresh: %v", err)
+	}
+	if discHits.Load() != 2 || jwksV2Hits.Load() != 1 {
+		t.Fatalf("rediscovery hits: disc=%d jwks_v2=%d", discHits.Load(), jwksV2Hits.Load())
+	}
+
+	now := time.Now()
+	claims := std(now)
+	claims.Issuer = srv.URL
+	if _, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, claims)); err != nil {
+		t.Fatalf("verify after discovery: %v", err)
+	}
+}
+
+func TestDiscoverRFC8414PathBasedFallback(t *testing.T) {
+	key := rsaKey(t, "k1")
+	var oidcHit, rfc8414Hit atomic.Int64
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tenants/acme/.well-known/openid-configuration":
+			oidcHit.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-authorization-server/tenants/acme":
+			rfc8414Hit.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   srv.URL + "/tenants/acme",
+				"jwks_uri": srv.URL + "/tenants/acme/jwks",
+			})
+		case "/tenants/acme/jwks":
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public()}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	iss := srv.URL + "/tenants/acme"
+	v := New(Config{Issuer: iss, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("rfc8414 discovery: %v", err)
+	}
+	if oidcHit.Load() != 1 || rfc8414Hit.Load() != 1 {
+		t.Fatalf("hits: oidc=%d rfc8414=%d, want 1 each", oidcHit.Load(), rfc8414Hit.Load())
+	}
+	claims := std(time.Now())
+	claims.Issuer = iss
+	if _, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, claims)); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+}
+
+func TestDiscoverIssuerMismatchRejected(t *testing.T) {
+	key := rsaKey(t, "k1")
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":   "https://other.issuer.test",
+				"jwks_uri": srv.URL + "/keys",
+			})
+		case "/keys":
+			_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public()}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	v := New(Config{Issuer: srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := v.Refresh(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "issuer mismatch") {
+		t.Fatalf("err = %v, want issuer mismatch", err)
+	}
+	if v.Ready() {
+		t.Fatal("verifier should not be ready after issuer mismatch")
+	}
+}
+
+func TestDiscoverHTTPSDowngradeAndUserinfoRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		jwksURI func(httpsURL string) string
+		wantErr string
+	}{
+		{
+			name:    "https to http downgrade",
+			jwksURI: func(httpsURL string) string { return strings.Replace(httpsURL, "https://", "http://", 1) + "/keys" },
+			wantErr: "must use https",
+		},
+		{
+			name:    "userinfo in jwks_uri",
+			jwksURI: func(httpsURL string) string { return strings.Replace(httpsURL, "https://", "https://user:pass@", 1) + "/keys" },
+			wantErr: "invalid jwks_uri",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/.well-known/openid-configuration" {
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"issuer":   srv.URL,
+						"jwks_uri": tc.jwksURI(srv.URL),
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			defer srv.Close()
+
+			v := New(Config{
+				Issuer:    srv.URL,
+				Audiences: []string{audience},
+				Client:    srv.Client(),
+			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			err := v.Refresh(context.Background())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDiscoverAndJWKSRedirectBlocked(t *testing.T) {
+	key := rsaKey(t, "k1")
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{key.Public()}})
+	}))
+	defer target.Close()
+
+	t.Run("discovery redirect blocked", func(t *testing.T) {
+		targetHits.Store(0)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		v := New(Config{Issuer: srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err := v.Refresh(context.Background()); err == nil {
+			t.Fatal("want error on discovery redirect")
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target was hit %d times", targetHits.Load())
+		}
+	})
+
+	t.Run("jwks redirect blocked", func(t *testing.T) {
+		targetHits.Store(0)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		v := New(Config{Issuer: issuer, JWKSURI: srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err := v.Refresh(context.Background()); err == nil {
+			t.Fatal("want error on jwks redirect")
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("redirect target was hit %d times", targetHits.Load())
+		}
+	})
 }

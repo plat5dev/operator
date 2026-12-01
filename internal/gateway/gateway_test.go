@@ -648,6 +648,32 @@ func TestClientDisconnectWritesNoBody(t *testing.T) {
 	}
 }
 
+func TestGatewayMetricsNormalizeMethodAndRoute(t *testing.T) {
+	reg := metrics.NewRegistry()
+	up := newUpstream(t, nil)
+	h, _ := setupWith(t, up.srv.URL, fakeAuth{}, 0, nil, reg)
+
+	do(h, "PROPFIND", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good"})
+	do(h, "GET", "/unknown/high-cardinality/12345", map[string]string{"Authorization": "Bearer good"})
+
+	m := httptest.NewRecorder()
+	reg.ServeHTTP(m, httptest.NewRequest("GET", "/metrics", nil))
+	body := m.Body.String()
+	for _, want := range []string{
+		`http_requests_total{method="OTHER",route="unmatched",status="418"} 1`,
+		`http_requests_total{method="GET",route="unmatched",status="404"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q in:\n%s", want, body)
+		}
+	}
+	for _, forbidden := range []string{"PROPFIND", "/unknown/high-cardinality/12345"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("metrics leaked %q in:\n%s", forbidden, body)
+		}
+	}
+}
+
 func lastLog(t *testing.T, logs *bytes.Buffer) map[string]any {
 	t.Helper()
 	var last map[string]any

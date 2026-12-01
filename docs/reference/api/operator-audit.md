@@ -123,6 +123,8 @@ PUT /internal/events/{request_id}
 
 Malformed includes: `occurred_at` more than 24 hours from operator-audit's clock; `route` and `path` both set or both `null`; `route` set without `service`; `root_id` other than `nodes[0].id`, or set with `nodes` empty; `nodes` or `acting_as` without a `route`; `acting_as` with `nodes` empty; more than 32 nodes; `reason` empty or over 256 characters. A retry sends the same body. Unknown fields are ignored, so a newer gateway can send more.
 
+**Single-write finalized events.** For requests that end immediately before forwarding (for example, pre-forward rejections), `PUT /internal/events/{request_id}` may also carry a final `outcome` (`rejected`, `responded`, or `no_response`) together with `status`, `response_bytes` (defaults to `0` if omitted), `details`, and `created_id`. operator-audit writes the finalized event atomically in one transaction and assigns its export `seq`; no follow-up `PATCH` is needed. When `outcome` is omitted or `"pending"`, `status`, `response_bytes`, `details`, and `created_id` must be omitted or `null` (otherwise **422**). Final outcome field rules match [Outcome](#outcome) below.
+
 ### Outcome
 
 ```
