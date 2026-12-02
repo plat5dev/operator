@@ -60,4 +60,4 @@ cp .env.template .env   # set OPERATOR_VERSION, AUTH_*, AUTHORIZER_URL (or AUTHO
 docker compose -f docker-compose.prod.yml --env-file .env up -d
 ```
 
-Mount your deployment's `operator.yml` (`CONFIG_FILE`) with your services, optional `control_plane.url`, and `authorizer` settings ([`docs/reference/config.md`](../docs/reference/config.md)).
+Mount your deployment's portable `operator.yml` (`CONFIG_FILE`) with your services and `authorizer` mode, and wire `CONTROL_PLANE_URL`, `IDENTITY_URL`, `AUTHORIZER_URL`, and `AUDIT_MODE` in `.env` ([`docs/reference/config.md`](../docs/reference/config.md)).
