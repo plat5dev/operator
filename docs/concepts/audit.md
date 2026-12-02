@@ -23,9 +23,9 @@ An event is one request, not one change. A service may add what changed ([detail
 
 This gateway is the only writer. Services are told the operator id and, when acting as one, the member ([requests](requests.md#acting-as-a-member)); the record of who did what is still this log. Details flow from the service to this gateway, never the other way.
 
-Audit is on or off for the whole deployment. There is no mix.
+Audit is on (`AUDIT_MODE=sync`, default) or off (`AUDIT_MODE=off`) for the whole deployment. There is no mix.
 
-| | Audit on (default) | Audit off (`AUDIT_ENABLED=false`) |
+| | Audit on (`AUDIT_MODE=sync`, default) | Audit off (`AUDIT_MODE=off`) |
 |---|---|---|
 | `AUDIT_URL` | Required to boot | Ignored |
 | `operator-audit` | Runs | Not run |
@@ -45,7 +45,7 @@ With audit on, every request that authenticates is recorded (other than `POST /a
 | **503**, operator IdP keys never fetched | None. Token can't be judged |
 | `POST /access/routes` | None. Advisory UI check; never forwards |
 | **503**, intent not written | None, or `rejected` if the intent landed unseen ([delivery](#delivery)) |
-| **400** unacceptable path, **404** unknown service or non-`/services/` path | `rejected`. `route` is `null`, `path` is set |
+| **400** unacceptable path, **404** unknown service, non-`/services/` path, or unlisted route (when `allow_unlisted_routes` is `false`, the default) | `rejected`. `route` is `null`, `path` is set |
 | **404** route node not found | `rejected`. `service` and `route` are set, `nodes` is `[]` |
 | **400** invalid or unscoped `X-Plat5-As-Member`, member not active, or invalid `X-Plat5-Operator-Reason` | `rejected` |
 | **403** AuthZEN denied | `rejected`. `status: 403`; `details: { "policy_reason": "…" }` when PDP returned `context.reason` |
@@ -87,7 +87,7 @@ None of them can create an event, or change its outcome, status, actor, nodes, r
 
 ## Reading
 
-`GET /services/operator-audit/operator-audit-events`, on operator-audit's public port, published through this gateway like any service. So each read is itself an event. Events come back newest first, filtered by actor, member acted as, reason, node (an event on the node or anything below it), service, route, params, outcome, request id, created id, and time. Shapes and filters: [`reference/api/operator-audit.md`](../reference/api/operator-audit.md).
+`GET /services/operator-audit/operator-audit-events`, on operator-audit's public port, published through this gateway like any service. So each read is itself an event. Events come back newest first, filtered by actor, member acted as, reason, node (an event whose `nodes` chain or `created_id` matches the node or anything below it), service, route, params, outcome, request id, created id, and time. Shapes and filters: [`reference/api/operator-audit.md`](../reference/api/operator-audit.md).
 
 Access to read the operator audit log is controlled by the AuthZEN authorizer (or open to any authenticated operator when `authorizer.mode: disabled`).
 

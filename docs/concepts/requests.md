@@ -13,12 +13,12 @@ Every request, in order:
 1. **Preflight.** An `OPTIONS` preflight from an allowed origin is answered here. Never forwarded, never audited.
 2. **Authenticate.** A missing or invalid token → **401** (not audited). Operator IdP keys never fetched → **503** (not audited).
 3. **Route checks.** `POST /access/routes` runs batch AuthZEN checks for a console UI and returns without auditing or forwarding ([`reference/gateway.md`](../reference/gateway.md#route-checks)).
-4. **Parse and match.** Validate the path and parse `/services/{service}/{upstream_path…}`. Look up `{service}` in the merged service registry (`operator.yml` + optional control-plane snapshot). Match `(method, upstream_path)` against that service's route templates (optional: unlisted paths on a known service are valid unscoped requests). Parse `X-Plat5-As-Member` and `X-Plat5-Operator-Reason`. Nothing is answered yet.
+4. **Parse and match.** Validate the path and parse `/services/{service}/{upstream_path…}`. Look up `{service}` in the merged service registry (`operator.yml` + self-described `/internal/routes` manifests + optional control-plane `/internal/services` catalog). Match `(method, upstream_path)` against that service's route templates (default-closed: unlisted paths return **404** unless `allow_unlisted_routes: true` is opted in for that service). Parse `X-Plat5-As-Member` and `X-Plat5-Operator-Reason`. Nothing is answered yet.
 5. **Resolve.** On a matched route template with `node`: fetch the node's chain from identity, and when acting as a member, check that the member is active in the chain's root. Nothing is answered yet.
 6. **Audit intent**, when audit is on → **503** if it can't be written ([`concepts/audit.md`](audit.md#delivery)).
 7. **Answer what can't be forwarded.**
    - A path this gateway could read differently from the service → **400**.
-   - Path not under `/services/{service}/{path…}`, or `{service}` unknown → **404**.
+   - Path not under `/services/{service}/{path…}`, `{service}` unknown, or route unlisted (when `allow_unlisted_routes` is `false`) → **404**.
    - An invalid, repeated, or unscoped `X-Plat5-As-Member` header, or an invalid/repeated `X-Plat5-Operator-Reason` header → **400**.
    - The route node not found → **404**.
    - The member not active in the node's tree → **400**.
@@ -44,12 +44,14 @@ GET /services/operator-audit/operator-audit-events
 
 The gateway strips `/services/{service}` and forwards `/{upstream_path…}` unchanged (with the original query string) to that service's `url`.
 
-For a known service, the gateway checks its route templates (in priority order: explicit routes in `operator.yml`, upstream routes discovered from Plat5's control plane, and built-in templates for `identity`, `audit`, and `operator-audit`):
+For a known service, the gateway checks its route templates in priority order:
+
+1. Explicit `routes:` overrides in `operator.yml`
+2. Self-description manifest fetched from `GET {internal_url}/internal/routes` (`identity`, `audit`, `operator-audit`, and any internal user service exposing `/internal/routes`)
+3. Customer app routes discovered from Plat5's control plane (`GET {CONTROL_PLANE_URL}/internal/services`)
 
 - **Matched template:** gives the normalized `route`, extracted `params`, optional `node` param for chain resolution, and optional `plat5_permissions` (from control plane).
-- **Unlisted path on a known service:** forwarded unscoped (`route: null`, `path: "/…"`, `nodes: []`, no `X-Plat5-<Kind>-Id` headers). AuthZEN still authorizes the request using `service`, `method`, and `path`.
-
-Templates never act as an allowlist or denylist; authorization belongs solely to the AuthZEN PDP.
+- **Unlisted path on a known service:** rejected with **404** by default (preventing unscoped audit and AuthZEN blind spots). Only when a service explicitly opts into `allow_unlisted_routes: true` in `operator.yml` is an unlisted path forwarded unscoped (`route: null`, `path: "/…"`, `nodes: []`, no `X-Plat5-<Kind>-Id` headers) and authorized via `service`, `method`, and `path`.
 
 ## The route node
 

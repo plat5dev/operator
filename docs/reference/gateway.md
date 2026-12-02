@@ -85,11 +85,11 @@ On every API-port response, errors included:
 
 ## Boot, reload and ready
 
-Boot refuses a missing or invalid `CONFIG_FILE`, missing operator IdP config, invalid `TRUSTED_PROXIES`, invalid signing key config, `authorizer.mode: authzen` without `url` (or missing `token_env` value), or audit on without `AUDIT_URL`. JWKS and (when configured) the control-plane feed run in the background.
+Boot refuses a missing or invalid `CONFIG_FILE`, missing operator IdP config, invalid `TRUSTED_PROXIES`, invalid signing key config, `authorizer.mode: authzen` without `AUTHORIZER_URL`, or `AUDIT_MODE=sync` without `AUDIT_URL`. JWKS, service `/internal/routes` manifests, and (when configured) the control-plane `/internal/services` feed run in the background.
 
 `CONFIG_FILE` can be reloaded without restarting via `POST /reload` on `INTERNAL_PORT` or `SIGHUP`. If invalid, reload is refused (**422** on `POST /reload`) and the previous config stays active.
 
-`/health/ready` is **200** once JWKS has been fetched, otherwise **503**. Neither identity, control plane, authorizer, nor operator-audit is part of ready.
+`/health/ready` is **200** once JWKS has been fetched for all configured issuers (and, when `CONTROL_PLANE_URL` is set, the initial control-plane snapshot has been loaded), otherwise **503**. Neither identity, authorizer, nor operator-audit is part of ready.
 
 ## Errors
 
