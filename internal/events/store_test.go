@@ -176,6 +176,10 @@ func TestStoreList(t *testing.T) {
 	if got, _ := ids(Filter{CreatedID: "01jbx9x9b1c3d5e7f9g1h3j5k7"}); !eq(got, "r2") {
 		t.Fatalf("created: %v", got)
 	}
+	// Contract 7 parity: ?node_id= matches both nodes and created_id.
+	if got, _ := ids(Filter{NodeID: "01jbx9x9b1c3d5e7f9g1h3j5k7"}); !eq(got, "r2") {
+		t.Fatalf("node_id matches created_id: %v", got)
+	}
 	after, before := base.Add(time.Minute), base.Add(3*time.Minute)
 	if got, _ := ids(Filter{OccurredAfter: &after, OccurredBefore: &before}); !eq(got, "r2", "r1") {
 		t.Fatalf("time window: %v", got)

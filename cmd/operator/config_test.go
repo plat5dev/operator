@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,12 +32,14 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Port != "5004" || c.InternalPort != "8004" || c.ConfigFile != "operator.yml" || c.IDClaim != "sub" ||
-		c.UpstreamTimeout != 30*time.Second || len(c.AllowedOrigins) != 0 || len(c.TrustedProxies) != 0 {
+	if c.Port != "5004" || c.InternalPort != "8004" || c.ConfigFile != "operator.yml" ||
+		len(c.Issuers) != 1 || c.Issuers[0].SubjectClaim != "sub" ||
+		c.UpstreamTimeout != 30*time.Second || c.AuthorizerTimeout != 2*time.Second ||
+		len(c.AllowedOrigins) != 0 || len(c.TrustedProxies) != 0 {
 		t.Fatalf("%+v", c)
 	}
-	if strings.Join(c.Audiences, "|") != "operator-cli|operator-console" {
-		t.Fatalf("audiences = %v", c.Audiences)
+	if strings.Join(c.Issuers[0].Audiences, "|") != "operator-cli|operator-console" {
+		t.Fatalf("audiences = %v", c.Issuers[0].Audiences)
 	}
 	if c.AuditURL != "http://operator-audit:8005" {
 		t.Fatalf("audit = %q", c.AuditURL)
@@ -45,19 +49,59 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	m := base()
 	m["IDENTITY_URL"] = "http://identity:3000/"
+	m["IDENTITY_INTERNAL_URL"] = "http://identity:3001/"
 	m["CONTROL_PLANE_URL"] = "http://control-plane:5003/"
 	m["AUTHORIZER_MODE"] = "disabled"
+	m["AUTHORIZER_TIMEOUT"] = "4s"
+	m["AUTHORIZER_TOKEN"] = "tok-123"
 	m["TRUSTED_PROXIES"] = "10.0.0.0/8, 127.0.0.1"
 	c, err = loadConfig(env(m))
-	if err != nil || c.IdentityURL != "http://identity:3000" || c.ControlPlaneURL != "http://control-plane:5003" ||
-		c.AuthorizerMode != "disabled" || len(c.TrustedProxies) != 2 {
+	if err != nil || c.IdentityURL != "http://identity:3000" || c.IdentityInternalURL != "http://identity:3001" ||
+		c.ControlPlaneURL != "http://control-plane:5003" || c.AuthorizerMode != "disabled" ||
+		c.AuthorizerTimeout != 4*time.Second || c.AuthorizerToken != "tok-123" || len(c.TrustedProxies) != 2 {
 		t.Fatalf("overrides = %+v, %v", c, err)
 	}
 }
 
-func TestConfigAuditOff(t *testing.T) {
+func TestConfigMultiIssuerFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "idp.yml")
+	if err := os.WriteFile(path, []byte(`
+issuers:
+  - issuer: https://a.example.com
+    audiences: [op-a]
+    policy_claims:
+      groups: https://a.example.com/groups
+  - issuer: https://b.example.com
+    audiences: [op-b]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := loadConfig(env(map[string]string{
+		"IDP_CONFIG_FILE": path,
+		"AUDIT_MODE":      "off",
+	}))
+	if err != nil {
+		t.Fatalf("loadConfig IDP_CONFIG_FILE: %v", err)
+	}
+	if len(c.Issuers) != 2 {
+		t.Fatalf("got %d issuers, want 2", len(c.Issuers))
+	}
+
+	// Mutually exclusive with single-issuer AUTH_* vars.
+	if _, err := loadConfig(env(map[string]string{
+		"IDP_CONFIG_FILE": path,
+		"AUTH_ISSUER":     "https://a.example.com",
+		"AUDIT_MODE":      "off",
+	})); err == nil {
+		t.Fatal("expected error combining IDP_CONFIG_FILE and AUTH_ISSUER")
+	}
+}
+
+func TestConfigAuditModeOff(t *testing.T) {
 	m := base()
-	m["AUDIT_ENABLED"] = "false"
+	m["AUDIT_MODE"] = "off"
 	m["AUDIT_URL"] = ""
 	c, err := loadConfig(env(m))
 	if err != nil {
@@ -100,6 +144,7 @@ func TestConfigErrors(t *testing.T) {
 		"jwks with fragment":              {"AUTH_JWKS_URI": "https://idp.test/keys#frag"},
 		"jwks with trailing #":            {"AUTH_JWKS_URI": "https://idp.test/keys#"},
 		"no audience":                     {"AUTH_ALLOWED_AUDIENCES": " , "},
+		"wildcard audience":               {"AUTH_ALLOWED_AUDIENCES": "*"},
 		"wildcard origin":                 {"CORS_ALLOWED_ORIGINS": "*"},
 		"origin path":                     {"CORS_ALLOWED_ORIGINS": "https://a.test/app"},
 		"bad trusted proxies":             {"TRUSTED_PROXIES": "not-an-ip"},
@@ -108,10 +153,11 @@ func TestConfigErrors(t *testing.T) {
 		"port too high":                   {"PORT": "65536"},
 		"internal port negative":          {"INTERNAL_PORT": "-1"},
 		"bad timeout":                     {"UPSTREAM_TIMEOUT": "0s"},
+		"bad authz timeout":               {"AUTHORIZER_TIMEOUT": "0s"},
 		"bad identity url":                {"IDENTITY_URL": "identity:3000"},
 		"no audit url":                    {"AUDIT_URL": ""},
 		"bad audit url":                   {"AUDIT_URL": "operator-audit:8005"},
-		"audit enabled no":                {"AUDIT_ENABLED": "no"},
+		"bad audit mode":                  {"AUDIT_MODE": "async"},
 		"orphan kid":                      {"UPSTREAM_SIGNING_KEY_ID": "k-1"},
 		"bad signing key":                 {"UPSTREAM_SIGNING_KEY": "not-valid"},
 		"bad signing kid": {
@@ -171,12 +217,13 @@ func TestBuildAuthorizerReloadReusesMetrics(t *testing.T) {
 		Mode:    routes.AuthorizerModeAuthZEN,
 		URL:     "http://pdp.internal:8080",
 		Timeout: time.Second,
+		Token:   "secret",
 	}
-	a1, err := buildAuthorizer(cfg, reg, env(nil))
+	a1, err := buildAuthorizer(cfg, reg)
 	if err != nil || a1 == nil {
 		t.Fatalf("first buildAuthorizer: %v, %v", a1, err)
 	}
-	a2, err := buildAuthorizer(cfg, reg, env(nil))
+	a2, err := buildAuthorizer(cfg, reg)
 	if err != nil || a2 == nil {
 		t.Fatalf("second buildAuthorizer: %v, %v", a2, err)
 	}

@@ -17,8 +17,8 @@ import (
 	"github.com/plat5dev/operator/internal/httpx"
 )
 
-// ControlPlaneSnapshot is the latest service + upstream-route state pulled from
-// Plat5 control plane's GET /internal/gateway feed.
+// ControlPlaneSnapshot is the latest structured service catalog pulled from
+// Plat5 control plane's GET /internal/services feed (Contract 6).
 type ControlPlaneSnapshot struct {
 	Revision int64
 	Services map[string]*DiscoveredService
@@ -28,11 +28,11 @@ type ControlPlaneSnapshot struct {
 type DiscoveredService struct {
 	Target  *url.URL
 	Timeout time.Duration
+	Builtin bool
 	Routes  []*Route
 }
 
-// ControlPlanePoller long-polls GET {url}/internal/gateway (without ?replica=, so it
-// never registers as a customer gateway replica) and pushes snapshots into onSnapshot.
+// ControlPlanePoller long-polls GET {url}/internal/services and pushes snapshots into onSnapshot.
 type ControlPlanePoller struct {
 	baseURL    string
 	client     *http.Client
@@ -66,7 +66,7 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
-			p.log.Warn("control-plane feed poll failed", "err", err, "retry_in", backoff.String())
+			p.log.Warn("control-plane services feed poll failed", "err", err, "retry_in", backoff.String())
 			select {
 			case <-ctx.Done():
 				return
@@ -89,13 +89,13 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 				return
 			}
 			p.onSnapshot(snap)
-			p.log.Info("control-plane snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
+			p.log.Info("control-plane services snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
 		}
 	}
 }
 
 func (p *ControlPlanePoller) pollOnce(ctx context.Context, after int64) (*ControlPlaneSnapshot, int, error) {
-	endpoint := p.baseURL + "/internal/gateway"
+	endpoint := p.baseURL + "/internal/services"
 	if after > 0 {
 		endpoint += "?after=" + strconv.FormatInt(after, 10)
 	}
@@ -109,7 +109,7 @@ func (p *ControlPlanePoller) pollOnce(ctx context.Context, after int64) (*Contro
 		return nil, 0, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotFound {
+	if res.StatusCode == http.StatusNoContent || res.StatusCode == http.StatusNotModified || res.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, res.StatusCode, nil
 	}
@@ -121,43 +121,45 @@ func (p *ControlPlanePoller) pollOnce(ctx context.Context, after int64) (*Contro
 	if err != nil {
 		return nil, res.StatusCode, err
 	}
-	snap, err := ParseGatewayFeed(raw)
+	snap, err := ParseServicesFeed(raw)
 	if err != nil {
 		return nil, res.StatusCode, err
 	}
 	return snap, res.StatusCode, nil
 }
 
-type gatewayFeed struct {
-	Revision int64                          `json:"revision"`
-	Services map[string]*gatewayFeedService `json:"services"`
+type servicesFeed struct {
+	Revision int64                           `json:"revision"`
+	Services map[string]*servicesFeedService `json:"services"`
 }
 
-type gatewayFeedService struct {
-	URL      string              `json:"url"`
-	Timeouts *gatewayFeedTimeout `json:"timeouts"`
-	Routes   []gatewayFeedRoute  `json:"routes"`
+type servicesFeedService struct {
+	URL      string               `json:"url"`
+	Timeouts *servicesFeedTimeout `json:"timeouts"`
+	Builtin  bool                 `json:"builtin"`
+	Routes   []servicesFeedRoute  `json:"routes"`
 }
 
-type gatewayFeedTimeout struct {
+type servicesFeedTimeout struct {
 	Response string `json:"response"`
 }
 
-type gatewayFeedRoute struct {
+type servicesFeedRoute struct {
 	Method      string          `json:"method"`
-	Scope       string          `json:"scope"`
 	Upstream    string          `json:"upstream"`
+	Scope       string          `json:"scope"`
+	NodeParam   string          `json:"node_param"`
 	Permissions json.RawMessage `json:"permissions"`
 }
 
 var dottedIDRe = regexp.MustCompile(`^\{([a-z][a-z0-9_]*)\.id\}$`)
 
-// ParseGatewayFeed decodes a Plat5 control-plane GET /internal/gateway JSON body into a
-// ControlPlaneSnapshot.
-func ParseGatewayFeed(raw []byte) (*ControlPlaneSnapshot, error) {
-	var feed gatewayFeed
+// ParseServicesFeed decodes a Plat5 control-plane GET /internal/services JSON body
+// into a ControlPlaneSnapshot (Contract 6).
+func ParseServicesFeed(raw []byte) (*ControlPlaneSnapshot, error) {
+	var feed servicesFeed
 	if err := json.Unmarshal(raw, &feed); err != nil {
-		return nil, fmt.Errorf("parse gateway feed: %w", err)
+		return nil, fmt.Errorf("parse services feed: %w", err)
 	}
 	snap := &ControlPlaneSnapshot{
 		Revision: feed.Revision,
@@ -177,24 +179,23 @@ func ParseGatewayFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 				timeout = d
 			}
 		}
-		ds := &DiscoveredService{Target: target, Timeout: timeout}
-		// Deduplicate routes that map to the same (method, normalized upstream template).
+		ds := &DiscoveredService{Target: target, Timeout: timeout, Builtin: svc.Builtin}
 		type key struct {
 			method string
 			path   string
 		}
 		byKey := map[key]*Route{}
 		var keys []key
-		for _, gr := range svc.Routes {
-			if !allowed[gr.Method] {
+		for _, sr := range svc.Routes {
+			if !allowed[sr.Method] {
 				continue
 			}
-			tpl, nodeParam, ok := normalizeUpstreamTemplate(gr.Upstream, gr.Scope)
+			tpl, nodeParam, ok := normalizeServiceRoute(sr.Upstream, sr.NodeParam, sr.Scope)
 			if !ok {
 				continue
 			}
-			perms := parsePermissions(gr.Permissions)
-			k := key{method: gr.Method, path: tpl}
+			perms := parsePermissions(sr.Permissions)
+			k := key{method: sr.Method, path: tpl}
 			if existing, exists := byKey[k]; exists {
 				if existing.Node == "" && nodeParam != "" {
 					existing.Node = nodeParam
@@ -204,7 +205,7 @@ func ParseGatewayFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 			}
 			r := &Route{
 				Path:        tpl,
-				Methods:     []string{gr.Method},
+				Methods:     []string{sr.Method},
 				Node:        nodeParam,
 				Permissions: perms,
 			}
@@ -222,12 +223,20 @@ func ParseGatewayFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 	return snap, nil
 }
 
-// normalizeUpstreamTemplate converts a Plat5 gateway upstream template such as
-// "/projects/{project.id}/plans/{plan_id}" (with scope "project") into an operator route
-// template "/projects/{project_id}/plans/{plan_id}" with node param "project_id".
-func normalizeUpstreamTemplate(upstream, scope string) (template string, nodeParam string, ok bool) {
+// normalizeServiceRoute converts a structured control-plane route's upstream template
+// (e.g. "/projects/{project.id}/plans/{plan_id}" with node_param "project.id") into an
+// operator route template "/projects/{project_id}/plans/{plan_id}" with bare node param "project_id".
+func normalizeServiceRoute(upstream, rawNodeParam, scope string) (template string, nodeParam string, ok bool) {
 	if !strings.HasPrefix(upstream, "/") || upstream == "/" {
 		return "", "", false
+	}
+	// Normalize declared node_param ("project.id" -> "project_id", bare "node_id" stays "node_id").
+	if rawNodeParam != "" {
+		if base, isDot := strings.CutSuffix(rawNodeParam, ".id"); isDot {
+			nodeParam = base + "_id"
+		} else {
+			nodeParam = rawNodeParam
+		}
 	}
 	parts := strings.Split(upstream[1:], "/")
 	out := make([]string, len(parts))
@@ -236,7 +245,7 @@ func normalizeUpstreamTemplate(upstream, scope string) (template string, nodePar
 			kind := m[1]
 			param := kind + "_id"
 			out[i] = "{" + param + "}"
-			if scope != "" && scope != "user" && scope != "public" && kind == scope {
+			if nodeParam == "" && scope != "" && scope != "user" && scope != "public" && kind == scope {
 				nodeParam = param
 			}
 			continue
@@ -247,23 +256,19 @@ func normalizeUpstreamTemplate(upstream, scope string) (template string, nodePar
 }
 
 func parsePermissions(raw json.RawMessage) []string {
-	raw = bytesTrimSpace(raw)
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
 		return nil
 	}
 	var list []string
-	if err := json.Unmarshal(raw, &list); err == nil {
+	if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
 		return list
 	}
 	var single string
-	if err := json.Unmarshal(raw, &single); err == nil && single != "" && single != "any_member" {
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil && single != "" && single != "any_member" {
 		return []string{single}
 	}
 	return nil
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }
 
 func mergeStrings(a, b []string) []string {

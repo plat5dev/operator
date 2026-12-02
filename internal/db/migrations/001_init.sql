@@ -52,6 +52,8 @@ CREATE INDEX audit_events_acting_as ON audit_events (acting_as_member_id, id DES
 CREATE INDEX audit_events_reason ON audit_events (reason, id DESC)
     WHERE reason IS NOT NULL;
 CREATE INDEX audit_events_node_ids ON audit_events USING GIN (node_ids);
+CREATE INDEX audit_events_created_id ON audit_events (created_id, id DESC)
+    WHERE created_id IS NOT NULL;
 CREATE INDEX audit_events_params ON audit_events USING GIN (params jsonb_path_ops);
 -- Stale pending events are counted every minute.
 CREATE INDEX audit_events_pending ON audit_events (occurred_at) WHERE outcome = 'pending';

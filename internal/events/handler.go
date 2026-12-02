@@ -45,12 +45,38 @@ func NewHandler(s store, log *slog.Logger) *Handler {
 // Head returns the handler's export sequence tracker for background polling.
 func (h *Handler) Head() *Head { return h.head }
 
-// MountInternal registers the gateway's writes and the deployment-wide export
-// feed, on the internal port: only the deployment's network reaches it.
+// MountInternal registers the gateway's writes, the deployment-wide export
+// feed, and the /internal/routes self-description manifest on the internal port.
 func (h *Handler) MountInternal(mux *http.ServeMux) {
 	mux.HandleFunc("GET /internal/events", h.Export)
 	mux.HandleFunc("PUT /internal/events/{request_id}", h.PutIntent)
 	mux.HandleFunc("PATCH /internal/events/{request_id}", h.PatchOutcome)
+	mux.HandleFunc("GET /internal/routes", h.RoutesManifest)
+}
+
+type routeManifestEntry struct {
+	Path      string   `json:"path"`
+	Methods   []string `json:"methods"`
+	NodeParam string   `json:"node_param,omitempty"`
+}
+
+type routeManifest struct {
+	Service string               `json:"service"`
+	Routes  []routeManifestEntry `json:"routes"`
+}
+
+var operatorAuditRouteManifest = routeManifest{
+	Service: "operator-audit",
+	Routes: []routeManifestEntry{
+		{Path: "/operator-audit-events", Methods: []string{"GET"}},
+	},
+}
+
+// RoutesManifest serves GET /internal/routes on INTERNAL_PORT (Contract 6).
+func (h *Handler) RoutesManifest(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(operatorAuditRouteManifest)
 }
 
 // MountPublic registers the operator log read. The gateway publishes it as a route.

@@ -548,7 +548,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case pathErr != nil:
 		rejectStatus = http.StatusBadRequest
 		rejectWrite = func() { apierr.InvalidRequest(w, r) }
-	case match == nil:
+	case match == nil || match.Unlisted:
 		rejectStatus = http.StatusNotFound
 		rejectWrite = func() { apierr.NotFound(w, r) }
 	case asMemberErr != nil, reasonErr != nil:

@@ -1,45 +1,39 @@
 # Config
 
-This gateway's config file: `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). A missing or invalid file refuses boot. How the gateway uses it: [requests](../concepts/requests.md).
+This gateway's portable config file: `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). Deployment-specific URLs and secrets (`CONTROL_PLANE_URL`, `AUTHORIZER_URL`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE`) live in environment variables ([`env.md`](env.md)). A missing or invalid file refuses boot.
 
 ## Format
 
 ```yaml
-# Optional: long-poll Plat5's control plane (GET /internal/gateway) for app services
-# and upstream route templates.
-control_plane:
-  url: http://control-plane:5003
-
-# Service registry. Explicit entries always exist and win over control-plane on name
-# collision. `identity`, `audit`, and `operator-audit` automatically carry built-in
-# route templates for node resolution and normalized audit routes.
+# Service registry. Core services self-describe via GET /internal/routes on internal_url;
+# customer app services and routes are discovered from Plat5 control-plane (GET /internal/services).
 services:
   identity:
     url: http://identity:3000
+    internal_url: http://identity:3001
   audit:
     url: http://audit:3002
+    internal_url: http://audit:3003
   operator-audit:
     url: http://operator-audit:5005
-  # Optional: add operator-only node routes on a control-plane service (url may be omitted
-  # when control_plane is configured), or declare an internal-only service:
+    internal_url: http://operator-audit:8005
+  # Optional override or internal-only service:
   # api:
   #   routes:
   #     - path: /projects/{project_id}/force-rebuild
   #       node: project_id
   #       methods: [POST]
-  # billing:
-  #   url: http://billing:4000
-  #   timeout: 15s
+  # legacy:
+  #   url: http://legacy:4000
+  #   allow_unlisted_routes: true   # explicit opt-in; default is closed (404)
 
 # Authorization (OpenID AuthZEN 1.0 PDP). Default mode is `authzen`.
+# URL, timeout, and bearer token come strictly from env (AUTHORIZER_URL, AUTHORIZER_TIMEOUT, AUTHORIZER_TOKEN).
 authorizer:
   mode: authzen                       # authzen (default) | disabled
-  url: http://topaz:9393              # required when mode is authzen
-  timeout: 2s                         # default 2s
-  token_env: OPERATOR_AUTHORIZER_TOKEN
 
-# Optional dotted JWT claim paths from the operator IdP forwarded to AuthZEN as
-# subject.properties.claims.
+# Logical JWT claim keys forwarded to AuthZEN as subject.properties.claims
+# (each issuer in IDP_CONFIG_FILE can map logical names to provider-specific keys such as Auth0 URIs or Cognito keys).
 policy_claims: [groups, roles, amr]
 ```
 
@@ -47,57 +41,37 @@ Unknown fields refuse boot.
 
 ## Fields
 
-### `control_plane` (optional)
-
-| Field | Rule |
-|-------|------|
-| `url` | Base URL (`http://` or `https://`, host and port, no query or fragment) of Plat5's control plane internal port (e.g. `http://control-plane:5003`). Overridden by `CONTROL_PLANE_URL` env var when set |
-
-When configured, the gateway long-polls `GET {url}/internal/gateway` (without `?replica=`, so it never registers as a customer gateway replica) in the background. It merges every service's `url` and expanded upstream routes into the active registry:
-
-- A service's upstream route like `/projects/{project.id}/plans/{plan_id}/versions` with `scope: project` becomes operator template `/projects/{project_id}/plans/{plan_id}/versions` with `node: project_id` and its `plat5_permissions` attached.
-- Explicit entries under `services:` stay reachable even before control plane's first apply or while control plane is down.
-
 ### `services`
 
-Map of service name (`[a-z][a-z0-9-]*`, max 128 bytes) to service settings:
+Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to service settings:
 
 | Field | Rule |
 |-------|------|
-| `url` | `http://` or `https://`, host and port, no path/query/credentials. Required unless `control_plane.url` is configured (in which case `url` is inherited from control plane if present) |
+| `url` | `http://` or `https://`, host and port, no path/query/credentials. Required unless `CONTROL_PLANE_URL` is configured (in which case `url` is inherited from `GET /internal/services` if present) |
+| `internal_url` | Optional `http://` or `https://` base URL whose `GET /internal/routes` returns the service's route self-description manifest |
 | `timeout` | Optional positive duration overriding `UPSTREAM_TIMEOUT` for this service |
-| `routes` | Optional list of extra route templates for node extraction and audit/policy normalization |
+| `allow_unlisted_routes` | Boolean, default **`false`**. When `false`, any path not declared in `routes`, `GET /internal/routes`, or `GET /internal/services` returns **404** (default-closed). Set `true` only to opt into unscoped passthrough |
+| `routes` | Optional override list of route templates (takes highest precedence over `/internal/routes` manifests and `GET /internal/services`) |
 
-### Extra `routes` fields
+### Route discovery priority
 
-| Field | Rule |
-|-------|------|
-| `path` | Template starting with `/`, literal segments and bare `{name}` params (`[a-z][a-z0-9_]*`). No dotted params |
-| `methods` | List of verbs (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`) |
-| `node` | Optional param name in `path` holding the Plat5 node id this route addresses |
+1. Explicit `services.<name>.routes` in `operator.yml`
+2. Self-description manifest from `GET {internal_url}/internal/routes` (`identity`, `audit`, `operator-audit`, and any internal user service exposing `/internal/routes`)
+3. Structured catalog from Plat5 `control-plane` (`GET {CONTROL_PLANE_URL}/internal/services`)
 
-No two routes in the same service's `routes` list may overlap on the same method. Route templates provide `route` normalization and `node` resolution—they are **not** an allowlist; unlisted paths on a known service forward unscoped (`route: null`, `nodes: []`) subject to AuthZEN.
+When `CONTROL_PLANE_URL` is configured, `GET /health/ready` waits for both JWKS readiness and the initial control-plane snapshot.
 
 ### `authorizer`
 
 | Field | Rule |
 |-------|------|
 | `mode` | `authzen` (default) or `disabled`. Overridden by `AUTHORIZER_MODE` env var when set |
-| `url` | Base URL of an OpenID AuthZEN 1.0 PDP (`http://` or `https://`, optional path prefix without trailing slash). Required when `mode` is `authzen`. Overridden by `AUTHORIZER_URL` env var when set |
-| `timeout` | Positive duration per AuthZEN request. Default `2s` |
-| `token_env` | Optional environment variable name holding a bearer token sent as `Authorization: Bearer <value>` to the PDP. If named, the env var must be non-empty at boot |
+
+When `mode` is `authzen`, `AUTHORIZER_URL` is required via environment variable (along with optional `AUTHORIZER_TIMEOUT` and `AUTHORIZER_TOKEN`).
 
 ### `policy_claims` (optional)
 
-List of dotted JWT claim paths (each non-empty, up to 32) extracted from verified operator JWTs and forwarded to AuthZEN under `subject.properties.claims`.
-
-## Built-in core templates
-
-When `identity`, `audit`, or `operator-audit` are present in the service registry, the gateway automatically attaches built-in route templates for their documented service APIs (node chain params and normalized route templates), with lower priority than any explicit `routes` in `operator.yml` and control-plane routes.
-
-## Identity
-
-`IDENTITY_URL` (env var) or `services.identity.url` (in `operator.yml`) provides Plat5 identity's public base URL for node chain and member lookups. Required whenever any service or route uses node resolution (`IDENTITY_URL` takes precedence if both are set).
+List of logical claim keys (matching `^[\x21-\x7e]{1,256}$`, up to 32) extracted from verified operator JWTs (exact top-level key lookup first, falling back to dot-traversal) and forwarded to AuthZEN under `subject.properties.claims`.
 
 ## Reloading
 

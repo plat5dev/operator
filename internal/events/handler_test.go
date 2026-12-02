@@ -413,3 +413,18 @@ func TestSingleWriteFinalizedIntentAdvancesHead(t *testing.T) {
 		t.Fatalf("PatchOutcome called ExportHead %d times, want 0", s.exportHeadCalls)
 	}
 }
+
+func TestRoutesManifest(t *testing.T) {
+	srv := mux(&memStore{})
+	w := call(srv, "GET", "/internal/routes", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /internal/routes status=%d body=%s", w.Code, w.Body.String())
+	}
+	var m routeManifest
+	if err := json.Unmarshal(w.Body.Bytes(), &m); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if m.Service != "operator-audit" || len(m.Routes) != 1 || m.Routes[0].Path != "/operator-audit-events" {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+}

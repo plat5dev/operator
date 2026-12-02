@@ -1,4 +1,4 @@
-// Package auth validates operator JWTs. Contract: docs/reference/idp.md.
+// Package auth validates operator JWTs across 1..N trusted issuers. Contract: docs/reference/idp.md.
 package auth
 
 import (
@@ -25,7 +25,7 @@ var (
 	ErrMissing = errors.New("missing")
 	ErrInvalid = errors.New("invalid")
 	ErrExpired = errors.New("expired")
-	// ErrNoKeys means JWKS has never been fetched. The token cannot be judged.
+	// ErrNoKeys means JWKS has never been fetched for all configured issuers.
 	ErrNoKeys = errors.New("no keys")
 )
 
@@ -45,16 +45,13 @@ var algorithms = []jose.SignatureAlgorithm{
 	jose.EdDSA,
 }
 
+// Config is the single-issuer configuration shorthand.
 type Config struct {
-	Issuer    string
-	JWKSURI   string
-	Audiences []string
-	// IDClaim is a dotted path into the claims. Default "sub".
-	IDClaim string
-	// EmailClaim is a dotted path to the operator's email. Default "email". Optional
-	// in the token: absent, the operator has no email.
-	EmailClaim string
-	// PolicyClaims are dotted JWT claim paths extracted onto Operator.Claims for AuthZEN.
+	Issuer       string
+	JWKSURI      string
+	Audiences    []string
+	IDClaim      string
+	EmailClaim   string
 	PolicyClaims []string
 	Client       *http.Client
 }
@@ -69,11 +66,11 @@ type Operator struct {
 	Claims map[string]any
 }
 
-type Verifier struct {
-	cfg          Config
-	log          *slog.Logger
-	now          func() time.Time
-	policyClaims atomic.Pointer[[]string]
+type issuerState struct {
+	cfg    IssuerConfig
+	client *http.Client
+	log    *slog.Logger
+	now    func() time.Time
 
 	ready atomic.Bool
 
@@ -86,47 +83,122 @@ type Verifier struct {
 	discoveredAt      time.Time
 }
 
+// Verifier validates operator JWTs against 1..N trusted issuers.
+type Verifier struct {
+	issuers      []*issuerState
+	byIssuer     map[string]*issuerState
+	log          *slog.Logger
+	now          func() time.Time
+	policyClaims atomic.Pointer[[]string]
+}
+
+// New constructs a single-issuer Verifier.
 func New(cfg Config, log *slog.Logger) *Verifier {
-	if cfg.IDClaim == "" {
-		cfg.IDClaim = "sub"
+	idClaim := cfg.IDClaim
+	if idClaim == "" {
+		idClaim = "sub"
 	}
-	if cfg.EmailClaim == "" {
-		cfg.EmailClaim = "email"
+	emailClaim := cfg.EmailClaim
+	if emailClaim == "" {
+		emailClaim = "email"
 	}
+	ic := IssuerConfig{
+		Issuer:       cfg.Issuer,
+		JWKSURI:      cfg.JWKSURI,
+		Audiences:    append([]string(nil), cfg.Audiences...),
+		SubjectClaim: idClaim,
+		EmailClaim:   &emailClaim,
+	}
+	return NewMulti([]IssuerConfig{ic}, cfg.PolicyClaims, cfg.Client, log)
+}
+
+// NewMulti constructs a Verifier trusting 1..N issuers (Contract 2).
+func NewMulti(issuers []IssuerConfig, policyClaims []string, client *http.Client, log *slog.Logger) *Verifier {
 	refuseRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	if cfg.Client == nil {
-		cfg.Client = &http.Client{
+	if client == nil {
+		client = &http.Client{
 			Transport:     httpx.NewTransport(0),
 			Timeout:       10 * time.Second,
 			CheckRedirect: refuseRedirect,
 		}
-	} else if cfg.Client.CheckRedirect == nil {
-		c := *cfg.Client
+	} else if client.CheckRedirect == nil {
+		c := *client
 		c.CheckRedirect = refuseRedirect
-		cfg.Client = &c
+		client = &c
 	}
-	v := &Verifier{cfg: cfg, log: log, now: time.Now}
-	v.SetPolicyClaims(cfg.PolicyClaims)
+	v := &Verifier{
+		issuers:  make([]*issuerState, 0, len(issuers)),
+		byIssuer: make(map[string]*issuerState, len(issuers)),
+		log:      log,
+		now:      time.Now,
+	}
+	v.SetPolicyClaims(policyClaims)
+	for _, ic := range issuers {
+		if ic.SubjectClaim == "" {
+			ic.SubjectClaim = "sub"
+		}
+		st := &issuerState{
+			cfg:    ic,
+			client: client,
+			log:    log,
+			now:    func() time.Time { return v.now() },
+		}
+		v.issuers = append(v.issuers, st)
+		v.byIssuer[ic.Issuer] = st
+	}
 	return v
 }
 
-// SetPolicyClaims atomically replaces the JWT claim paths forwarded to AuthZEN.
+// SetPolicyClaims atomically replaces the logical JWT claim keys forwarded to AuthZEN.
 func (v *Verifier) SetPolicyClaims(paths []string) {
 	cp := append([]string(nil), paths...)
 	v.policyClaims.Store(&cp)
 }
 
-// Ready reports whether JWKS has been fetched at least once.
-func (v *Verifier) Ready() bool { return v.ready.Load() }
+// Ready reports whether JWKS has been fetched at least once for every configured issuer.
+func (v *Verifier) Ready() bool {
+	if len(v.issuers) == 0 {
+		return false
+	}
+	for _, st := range v.issuers {
+		if !st.ready.Load() {
+			return false
+		}
+	}
+	return true
+}
 
-// Run fetches JWKS until the first success, then refreshes it periodically. It returns when ctx ends.
+// Run fetches JWKS for all issuers until each succeeds, then refreshes them periodically.
 func (v *Verifier) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, st := range v.issuers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st.run(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+// Refresh fetches JWKS for all configured issuers now. A failure keeps cached keys.
+func (v *Verifier) Refresh(ctx context.Context) error {
+	var errs []error
+	for _, st := range v.issuers {
+		if err := st.Refresh(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (st *issuerState) run(ctx context.Context) {
 	backoff := time.Second
-	for !v.Ready() {
-		if err := v.Refresh(ctx); err != nil {
-			v.log.Warn("jwks fetch failed", "err", err, "retry_in", backoff.String())
+	for !st.ready.Load() {
+		if err := st.Refresh(ctx); err != nil {
+			st.log.Warn("jwks fetch failed", "issuer", st.cfg.Issuer, "err", err, "retry_in", backoff.String())
 			select {
 			case <-ctx.Done():
 				return
@@ -142,65 +214,64 @@ func (v *Verifier) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := v.Refresh(ctx); err != nil {
-				v.log.Warn("jwks refresh failed; keeping cached keys", "err", err)
+			if err := st.Refresh(ctx); err != nil {
+				st.log.Warn("jwks refresh failed; keeping cached keys", "issuer", st.cfg.Issuer, "err", err)
 			}
 		}
 	}
 }
 
-// Refresh fetches JWKS now. A failure keeps the cached keys.
-func (v *Verifier) Refresh(ctx context.Context) error {
-	v.fetchMu.Lock()
-	defer v.fetchMu.Unlock()
-	return v.refresh(ctx)
+func (st *issuerState) Refresh(ctx context.Context) error {
+	st.fetchMu.Lock()
+	defer st.fetchMu.Unlock()
+	return st.refresh(ctx)
 }
 
-func (v *Verifier) refresh(ctx context.Context) error {
+func (st *issuerState) refresh(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 	defer cancel()
-	v.lastAttempt = v.now()
-	keys, err := v.fetch(ctx)
+	st.lastAttempt = st.now()
+	keys, err := st.fetch(ctx)
 	if err != nil {
 		return err
 	}
-	v.keysMu.Lock()
-	v.keys = keys
-	v.keysMu.Unlock()
-	v.ready.Store(true)
+	st.keysMu.Lock()
+	st.keys = keys
+	st.keysMu.Unlock()
+	st.ready.Store(true)
 	return nil
 }
 
-func (v *Verifier) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error) {
-	if v.cfg.JWKSURI != "" {
-		return v.fetchJWKS(ctx, v.cfg.JWKSURI)
+func (st *issuerState) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error) {
+	if st.cfg.JWKSURI != "" {
+		return st.fetchJWKS(ctx, st.cfg.JWKSURI)
 	}
-	if v.discoveredJWKSURI != "" && v.now().Sub(v.discoveredAt) < discoveryTTL {
-		keys, err := v.fetchJWKS(ctx, v.discoveredJWKSURI)
+	if st.discoveredJWKSURI != "" && st.now().Sub(st.discoveredAt) < discoveryTTL {
+		keys, err := st.fetchJWKS(ctx, st.discoveredJWKSURI)
 		if err == nil {
 			return keys, nil
 		}
-		v.discoveredJWKSURI = ""
+		st.discoveredJWKSURI = ""
 	}
-	jwksURI, err := v.discoverJWKSURI(ctx)
+	jwksURI, err := st.discoverJWKSURI(ctx)
 	if err != nil {
 		return nil, err
 	}
-	keys, err := v.fetchJWKS(ctx, jwksURI)
+	keys, err := st.fetchJWKS(ctx, jwksURI)
 	if err != nil {
 		return nil, err
 	}
-	v.discoveredJWKSURI = jwksURI
-	v.discoveredAt = v.now()
+	st.discoveredJWKSURI = jwksURI
+	st.discoveredAt = st.now()
 	return keys, nil
 }
 
-func (v *Verifier) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jose.JSONWebKey, error) {
+func (st *issuerState) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jose.JSONWebKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
 	if err != nil {
 		return nil, err
 	}
-	res, err := v.cfg.Client.Do(req)
+	res, err := st.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +288,6 @@ func (v *Verifier) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jo
 	}
 	keys := map[string]jose.JSONWebKey{}
 	for _, raw := range set.Keys {
-		// One key this library cannot read must not drop the rest.
 		var k jose.JSONWebKey
 		if err := k.UnmarshalJSON(raw); err != nil {
 			continue
@@ -237,13 +307,11 @@ func (v *Verifier) fetchJWKS(ctx context.Context, jwksURI string) (map[string]jo
 	return keys, nil
 }
 
-// discoverJWKSURI resolves jwks_uri via OIDC Discovery, falling back to RFC 8414
-// OAuth Authorization Server Metadata (matching Plat5 gateway).
-func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
-	issuerURL, err := url.Parse(v.cfg.Issuer)
+func (st *issuerState) discoverJWKSURI(ctx context.Context) (string, error) {
+	issuerURL, err := url.Parse(st.cfg.Issuer)
 	if err != nil || (issuerURL.Scheme != "http" && issuerURL.Scheme != "https") ||
 		issuerURL.Host == "" || issuerURL.RawQuery != "" || issuerURL.ForceQuery ||
-		issuerURL.Fragment != "" || strings.Contains(v.cfg.Issuer, "#") || issuerURL.User != nil {
+		issuerURL.Fragment != "" || strings.Contains(st.cfg.Issuer, "#") || issuerURL.User != nil {
 		return "", errors.New("jwks discovery failed: invalid issuer URL")
 	}
 	origin := issuerURL.Scheme + "://" + issuerURL.Host
@@ -259,7 +327,7 @@ func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
 			errs = append(errs, err)
 			continue
 		}
-		res, err := v.cfg.Client.Do(req)
+		res, err := st.client.Do(req)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("discover %s: %w", ep, err))
 			continue
@@ -280,7 +348,7 @@ func (v *Verifier) discoverJWKSURI(ctx context.Context) (string, error) {
 			errs = append(errs, fmt.Errorf("discover %s: %w", ep, err))
 			continue
 		}
-		if doc.Issuer != v.cfg.Issuer {
+		if doc.Issuer != st.cfg.Issuer {
 			return "", fmt.Errorf("jwks discovery failed: discover %s: issuer mismatch %q", ep, doc.Issuer)
 		}
 		jwksURI := strings.TrimSpace(doc.JWKSURI)
@@ -307,33 +375,32 @@ func validateJWKSURI(raw, issuerScheme string) error {
 	return nil
 }
 
-func (v *Verifier) lookup(kid string) (jose.JSONWebKey, bool) {
-	v.keysMu.RLock()
-	defer v.keysMu.RUnlock()
-	k, ok := v.keys[kid]
+func (st *issuerState) lookup(kid string) (jose.JSONWebKey, bool) {
+	st.keysMu.RLock()
+	defer st.keysMu.RUnlock()
+	k, ok := st.keys[kid]
 	return k, ok
 }
 
-// key returns the key for kid. An unknown kid refetches JWKS, at most once per refetchInterval.
-func (v *Verifier) key(ctx context.Context, kid string) (jose.JSONWebKey, bool) {
-	if k, ok := v.lookup(kid); ok {
+func (st *issuerState) key(ctx context.Context, kid string) (jose.JSONWebKey, bool) {
+	if k, ok := st.lookup(kid); ok {
 		return k, true
 	}
-	v.fetchMu.Lock()
-	defer v.fetchMu.Unlock()
-	if k, ok := v.lookup(kid); ok {
+	st.fetchMu.Lock()
+	defer st.fetchMu.Unlock()
+	if k, ok := st.lookup(kid); ok {
 		return k, true
 	}
-	if v.now().Sub(v.lastAttempt) < refetchInterval {
+	if st.now().Sub(st.lastAttempt) < refetchInterval {
 		return jose.JSONWebKey{}, false
 	}
-	if err := v.refresh(context.WithoutCancel(ctx)); err != nil {
-		v.log.WarnContext(ctx, "jwks refetch for unknown kid failed", "err", err)
+	if err := st.refresh(context.WithoutCancel(ctx)); err != nil {
+		st.log.WarnContext(ctx, "jwks refetch for unknown kid failed", "issuer", st.cfg.Issuer, "err", err)
 	}
-	return v.lookup(kid)
+	return st.lookup(kid)
 }
 
-// Verify checks an Authorization header value and returns the operator it names.
+// Verify checks an Authorization header value across all trusted issuers and returns the operator.
 func (v *Verifier) Verify(ctx context.Context, header string) (*Operator, error) {
 	if header == "" {
 		return nil, ErrMissing
@@ -349,7 +416,16 @@ func (v *Verifier) Verify(ctx context.Context, header string) (*Operator, error)
 	if err != nil || len(tok.Headers) != 1 || tok.Headers[0].KeyID == "" {
 		return nil, ErrInvalid
 	}
-	key, ok := v.key(ctx, tok.Headers[0].KeyID)
+	var unverified jwt.Claims
+	if err := tok.UnsafeClaimsWithoutVerification(&unverified); err != nil || unverified.Issuer == "" {
+		return nil, ErrInvalid
+	}
+	st, ok := v.byIssuer[unverified.Issuer]
+	if !ok {
+		return nil, ErrInvalid
+	}
+
+	key, ok := st.key(ctx, tok.Headers[0].KeyID)
 	if !ok {
 		return nil, ErrInvalid
 	}
@@ -365,8 +441,8 @@ func (v *Verifier) Verify(ctx context.Context, header string) (*Operator, error)
 		return nil, ErrInvalid
 	}
 	err = reg.ValidateWithLeeway(jwt.Expected{
-		Issuer:      v.cfg.Issuer,
-		AnyAudience: v.cfg.Audiences,
+		Issuer:      st.cfg.Issuer,
+		AnyAudience: st.cfg.Audiences,
 		Time:        v.now(),
 	}, leeway)
 	if errors.Is(err, jwt.ErrExpired) {
@@ -375,35 +451,80 @@ func (v *Verifier) Verify(ctx context.Context, header string) (*Operator, error)
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	id, _ := claim(all, v.cfg.IDClaim).(string)
-	if id == "" {
+	id, _ := ClaimLookup(all, st.cfg.SubjectClaim)
+	idStr, _ := id.(string)
+	if idStr == "" {
 		return nil, ErrInvalid
 	}
-	email, _ := claim(all, v.cfg.EmailClaim).(string)
+	email := extractEmail(all, st.cfg)
 	client, _ := all["azp"].(string)
 	if client == "" {
 		client, _ = all["client_id"].(string)
 	}
-	return &Operator{ID: id, Email: email, Issuer: reg.Issuer, ClientID: client, Claims: extractPolicyClaims(all, v.policyClaims.Load())}, nil
+	return &Operator{
+		ID:       idStr,
+		Email:    email,
+		Issuer:   reg.Issuer,
+		ClientID: client,
+		Claims:   extractPolicyClaims(all, v.policyClaims.Load(), st.cfg.PolicyClaims),
+	}, nil
 }
 
-func extractPolicyClaims(all map[string]any, paths *[]string) map[string]any {
-	if paths == nil || len(*paths) == 0 {
+func extractEmail(all map[string]any, cfg IssuerConfig) string {
+	emailKey := cfg.EffectiveEmailClaim()
+	if emailKey == "" {
+		return ""
+	}
+	val, ok := ClaimLookup(all, emailKey)
+	if !ok {
+		return ""
+	}
+	email, ok := val.(string)
+	if !ok || strings.TrimSpace(email) == "" {
+		return ""
+	}
+	if !cfg.TrustEmailClaim {
+		if verKey := cfg.EffectiveEmailVerifiedClaim(); verKey != "" {
+			if vv, exists := ClaimLookup(all, verKey); exists {
+				if verified, isBool := vv.(bool); isBool && !verified {
+					return ""
+				}
+			}
+		}
+	}
+	return email
+}
+
+func extractPolicyClaims(all map[string]any, logicalPaths *[]string, issuerMap map[string]string) map[string]any {
+	if logicalPaths == nil || len(*logicalPaths) == 0 {
 		return nil
 	}
 	var out map[string]any
-	for _, path := range *paths {
-		if val, ok := claimOK(all, path); ok {
+	for _, logical := range *logicalPaths {
+		jwtKey := logical
+		if mapped, ok := issuerMap[logical]; ok && mapped != "" {
+			jwtKey = mapped
+		}
+		if val, ok := ClaimLookup(all, jwtKey); ok {
 			if out == nil {
-				out = make(map[string]any, len(*paths))
+				out = make(map[string]any, len(*logicalPaths))
 			}
-			out[path] = val
+			out[logical] = val
 		}
 	}
 	return out
 }
 
-func claimOK(claims map[string]any, path string) (any, bool) {
+// ClaimLookup checks exact top-level claim key first (supporting Auth0 URI claims like
+// "https://example.com/groups" and Cognito "cognito:groups"), falling back to dot-traversal
+// for nested JSON objects (Level 3.1).
+func ClaimLookup(claims map[string]any, path string) (any, bool) {
+	if path == "" || claims == nil {
+		return nil, false
+	}
+	if v, ok := claims[path]; ok {
+		return v, true
+	}
 	var cur any = claims
 	for _, part := range strings.Split(path, ".") {
 		m, ok := cur.(map[string]any)
@@ -417,16 +538,4 @@ func claimOK(claims map[string]any, path string) (any, bool) {
 		cur = v
 	}
 	return cur, true
-}
-
-func claim(claims map[string]any, path string) any {
-	var cur any = claims
-	for _, part := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil
-		}
-		cur = m[part]
-	}
-	return cur
 }

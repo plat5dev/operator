@@ -1,16 +1,17 @@
-# Default operator gateway config. Contract: docs/reference/config.md.
-# Core Plat5 services carry built-in route templates for node resolution and normalized
-# audit routes; app services and their upstream routes are discovered from control_plane.
-control_plane:
-  url: http://control-plane:5003
-
+# Default portable operator gateway config. Contract: docs/reference/config.md.
+# Deployment URLs (CONTROL_PLANE_URL, AUTHORIZER_URL, AUTHORIZER_TOKEN) live in env.
+# Core Plat5 services self-describe via GET /internal/routes; customer app services
+# and routes are discovered from Plat5 control-plane (GET /internal/services).
 services:
   identity:
     url: http://identity:3000
+    internal_url: http://identity:3001
   audit:
     url: http://audit:3002
+    internal_url: http://audit:3003
   operator-audit:
     url: http://operator-audit:5005
+    internal_url: http://operator-audit:8005
 
 authorizer:
   mode: authzen

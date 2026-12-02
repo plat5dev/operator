@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -13,16 +14,16 @@ const (
 )
 
 const validConfig = `
-control_plane:
-  url: http://control-plane:5003
-
 services:
   identity:
     url: http://identity:3000
+    internal_url: http://identity:3001
   audit:
     url: http://audit:3002
+    internal_url: http://audit:3003
   operator-audit:
     url: http://operator-audit:5005
+    internal_url: http://operator-audit:8005
   billing:
     url: https://billing.internal
     timeout: 15s
@@ -30,18 +31,23 @@ services:
       - path: /nodes/{node_id}/invoices
         node: node_id
         methods: [GET, POST]
+  passthrough:
+    url: https://legacy.internal
+    allow_unlisted_routes: true
 
 authorizer:
   mode: authzen
-  url: http://topaz:8383
-  timeout: 3s
-  token_env: TOPAZ_TOKEN
 
-policy_claims: [groups, amr]
+policy_claims: [groups, amr, "https://app.example.com/roles", "cognito:groups"]
 `
 
 func TestParseValid(t *testing.T) {
-	cfg, err := Parse([]byte(validConfig), Overrides{})
+	cfg, err := Parse([]byte(validConfig), Overrides{
+		ControlPlaneURL:   "http://control-plane:5003/",
+		AuthorizerURL:     "http://topaz:8383/",
+		AuthorizerTimeout: 3 * time.Second,
+		AuthorizerToken:   "secret-tok",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,14 +55,18 @@ func TestParseValid(t *testing.T) {
 		t.Fatalf("cfg = %+v", cfg)
 	}
 	if cfg.Authorizer.Mode != AuthorizerModeAuthZEN || cfg.Authorizer.URL != "http://topaz:8383" ||
-		cfg.Authorizer.TokenEnv != "TOPAZ_TOKEN" {
+		cfg.Authorizer.Timeout != 3*time.Second || cfg.Authorizer.Token != "secret-tok" {
 		t.Fatalf("authorizer = %+v", cfg.Authorizer)
 	}
-	if strings.Join(cfg.PolicyClaims, ",") != "groups,amr" {
+	if len(cfg.PolicyClaims) != 4 || cfg.PolicyClaims[2] != "https://app.example.com/roles" || cfg.PolicyClaims[3] != "cognito:groups" {
 		t.Fatalf("policy_claims = %v", cfg.PolicyClaims)
 	}
-	if len(cfg.Services) != 4 {
+	if len(cfg.Services) != 5 {
 		t.Fatalf("services = %d", len(cfg.Services))
+	}
+	manifests := cfg.ManifestURLs()
+	if manifests["identity"] != "http://identity:3001" || manifests["audit"] != "http://audit:3003" || manifests["operator-audit"] != "http://operator-audit:8005" {
+		t.Fatalf("manifests = %+v", manifests)
 	}
 }
 
@@ -82,21 +92,23 @@ authorizer:
 
 func TestParseErrors(t *testing.T) {
 	cases := map[string]string{
-		"empty":                 `{}`,
-		"authzen missing url":   "services:\n  x: { url: http://x }\n",
-		"bad authz mode":        "services:\n  x: { url: http://x }\nauthorizer: { mode: magic }\n",
-		"bad authz timeout":     "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled, timeout: 0s }\n",
-		"bad service name":      "services:\n  Identity: { url: http://x }\nauthorizer: { mode: disabled }\n",
-		"no url without cp":     "services:\n  x: {}\nauthorizer: { mode: disabled }\n",
-		"url path":              "services:\n  x: { url: http://x/v1 }\nauthorizer: { mode: disabled }\n",
-		"bad timeout":           "services:\n  x: { url: http://x, timeout: -1s }\nauthorizer: { mode: disabled }\n",
-		"unknown field":         "unknown: 1\nservices:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\n",
-		"bad policy claim":      "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\npolicy_claims: ['bad..claim']\n",
-		"node not a param":      "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/{id}\n        node: other\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
-		"dotted param":          "services:\n  x:\n    url: http://x\n    routes:\n      - path: /projects/{project.id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
-		"overlapping routes":    "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/new\n        methods: [GET]\n      - path: /a/{id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
-		"options method":        "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a\n        methods: [OPTIONS]\nauthorizer: { mode: disabled }\n",
-		"service name too long": "services:\n  " + strings.Repeat("a", 129) + ": { url: http://x }\nauthorizer: { mode: disabled }\n",
+		"empty":                    `{}`,
+		"legacy control_plane blk": "control_plane:\n  url: http://cp:5003\nservices:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\n",
+		"legacy authorizer url":    "services:\n  x: { url: http://x }\nauthorizer: { mode: authzen, url: http://pdp }\n",
+		"legacy token_env":         "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled, token_env: TOK }\n",
+		"authzen missing env url":  "services:\n  x: { url: http://x }\n",
+		"bad authz mode":           "services:\n  x: { url: http://x }\nauthorizer: { mode: magic }\n",
+		"bad service name":         "services:\n  Identity: { url: http://x }\nauthorizer: { mode: disabled }\n",
+		"service name > 64 chars":  "services:\n  " + strings.Repeat("a", 65) + ": { url: http://x }\nauthorizer: { mode: disabled }\n",
+		"no url without cp":        "services:\n  x: {}\nauthorizer: { mode: disabled }\n",
+		"url path":                 "services:\n  x: { url: http://x/v1 }\nauthorizer: { mode: disabled }\n",
+		"bad timeout":              "services:\n  x: { url: http://x, timeout: -1s }\nauthorizer: { mode: disabled }\n",
+		"unknown field":            "unknown: 1\nservices:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\n",
+		"bad policy claim space":   "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\npolicy_claims: ['bad claim']\n",
+		"node not a param":         "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/{id}\n        node: other\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
+		"dotted param":             "services:\n  x:\n    url: http://x\n    routes:\n      - path: /projects/{project.id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
+		"overlapping routes":       "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/new\n        methods: [GET]\n      - path: /a/{id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
+		"options method":           "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a\n        methods: [OPTIONS]\nauthorizer: { mode: disabled }\n",
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -114,16 +126,14 @@ func TestShippedFiles(t *testing.T) {
 	}
 	// Shipped operator.yml defaults to mode: authzen and requires AUTHORIZER_URL (or AUTHORIZER_MODE=disabled).
 	if _, err := Parse(shippedRaw, Overrides{}); err == nil {
-		t.Fatal("shipped operator.yml must fail closed without authorizer.url")
+		t.Fatal("shipped operator.yml must fail closed without AUTHORIZER_URL")
 	}
 	cfg, err := Parse(shippedRaw, Overrides{AuthorizerURL: "http://topaz:8383"})
 	if err != nil {
 		t.Fatalf("shipped operator.yml with url: %v", err)
 	}
-	reg := NewRegistry(cfg)
-	m, err := reg.Resolve("GET", "/services/audit/nodes/"+nodeID+"/audit-events")
-	if err != nil || m == nil || m.Service != "audit" || m.Route != "/nodes/{node_id}/audit-events" || m.NodeID != nodeID {
-		t.Fatalf("audit resolve: %+v %v", m, err)
+	if manifests := cfg.ManifestURLs(); manifests["identity"] == "" || manifests["audit"] == "" || manifests["operator-audit"] == "" {
+		t.Fatalf("shipped operator.yml missing internal_url manifests: %+v", manifests)
 	}
 
 	devRaw, err := os.ReadFile("../../compose/operator.yml")
@@ -135,25 +145,49 @@ func TestShippedFiles(t *testing.T) {
 	}
 }
 
-func TestRegistryResolveAndControlPlaneMerge(t *testing.T) {
-	cfg, err := Parse([]byte(validConfig), Overrides{})
+func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
+	cfg, err := Parse([]byte(validConfig), Overrides{
+		ControlPlaneURL: "http://control-plane:5003",
+		AuthorizerURL:   "http://topaz:8383",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg := NewRegistry(cfg)
-
-	// Built-in identity template works with zero route YAML.
-	m, err := reg.Resolve("POST", "/services/identity/nodes/"+nodeID+"/children/project")
-	if err != nil || m == nil || m.Service != "identity" || m.UpstreamPath != "/nodes/"+nodeID+"/children/project" ||
-		m.Route != "/nodes/{node_id}/children/{kind}" || m.NodeID != nodeID || m.Params["kind"] != "project" {
-		t.Fatalf("identity resolve: %+v %v", m, err)
+	if reg.ControlPlaneReady() {
+		t.Fatal("ControlPlaneReady should be false before first snapshot")
 	}
 
-	// Unlisted path on known service resolves unscoped (no magic ULID scanning).
+	// Load identity's self-description manifest (GET /internal/routes).
+	manifestJSON := `{
+		"service": "identity",
+		"routes": [
+			{"path": "/nodes/{node_id}/children/{kind}", "methods": ["GET", "POST"], "node_param": "node_id"},
+			{"path": "/users/{user_id}/idp-links", "methods": ["GET", "POST"]}
+		]
+	}`
+	svcName, manifestRoutes, err := ParseRouteManifest([]byte(manifestJSON))
+	if err != nil || svcName != "identity" {
+		t.Fatalf("ParseRouteManifest: %v %q", err, svcName)
+	}
+	reg.SetServiceManifest(svcName, manifestRoutes)
+
+	m, err := reg.Resolve("POST", "/services/identity/nodes/"+nodeID+"/children/project")
+	if err != nil || m == nil || m.Unlisted || m.Service != "identity" ||
+		m.Route != "/nodes/{node_id}/children/{kind}" || m.NodeID != nodeID || m.Params["kind"] != "project" {
+		t.Fatalf("identity manifest resolve: %+v %v", m, err)
+	}
+
+	// Default-closed: unlisted path on billing marks Unlisted=true (404 at gateway).
 	m, err = reg.Resolve("GET", "/services/billing/internal/debug/"+nodeID)
-	if err != nil || m == nil || m.Service != "billing" || m.UpstreamPath != "/internal/debug/"+nodeID ||
-		m.Route != "" || m.NodeID != "" {
-		t.Fatalf("unlisted resolve: %+v %v", m, err)
+	if err != nil || m == nil || !m.Unlisted || m.Route != "" {
+		t.Fatalf("expected default-closed Unlisted=true on billing, got %+v %v", m, err)
+	}
+
+	// Explicit opt-in: allow_unlisted_routes=true forwards unlisted path unscoped.
+	m, err = reg.Resolve("GET", "/services/passthrough/internal/debug/"+nodeID)
+	if err != nil || m == nil || m.Unlisted || m.Service != "passthrough" || m.Route != "" {
+		t.Fatalf("expected opt-in passthrough, got %+v %v", m, err)
 	}
 
 	// Non-/services path or unknown service returns nil (404).
@@ -164,18 +198,20 @@ func TestRegistryResolveAndControlPlaneMerge(t *testing.T) {
 		t.Fatalf("unknown service: %+v %v", m, err)
 	}
 
-	// Feed a control-plane snapshot: discovers "api" service and its upstream templates.
+	// Feed a control-plane GET /internal/services snapshot.
 	feed := `{
 		"revision": 7,
 		"services": {
 			"api": {
 				"url": "http://api:3000",
 				"timeouts": { "response": "12s" },
+				"builtin": false,
 				"routes": [
 					{
 						"method": "POST",
 						"scope": "project",
 						"upstream": "/projects/{project.id}/tasks/{task_id}",
+						"node_param": "project.id",
 						"permissions": ["task:write"]
 					},
 					{
@@ -188,21 +224,29 @@ func TestRegistryResolveAndControlPlaneMerge(t *testing.T) {
 			}
 		}
 	}`
-	snap, err := ParseGatewayFeed([]byte(feed))
+	snap, err := ParseServicesFeed([]byte(feed))
 	if err != nil {
 		t.Fatal(err)
 	}
 	reg.SetControlPlane(snap)
+	if !reg.ControlPlaneReady() {
+		t.Fatal("ControlPlaneReady should be true after SetControlPlane")
+	}
 
 	m, err = reg.Resolve("POST", "/services/api/projects/"+nodeID+"/tasks/t_1")
-	if err != nil || m == nil || m.Service != "api" || m.Target.String() != "http://api:3000" ||
+	if err != nil || m == nil || m.Unlisted || m.Service != "api" || m.Target.String() != "http://api:3000" ||
 		m.Route != "/projects/{project_id}/tasks/{task_id}" || m.NodeID != nodeID ||
 		m.Params["task_id"] != "t_1" || len(m.Permissions) != 1 || m.Permissions[0] != "task:write" {
 		t.Fatalf("api resolve: %+v %v", m, err)
 	}
 	m, err = reg.Resolve("GET", "/services/api/users/"+userID+"/prefs")
-	if err != nil || m == nil || m.Route != "/users/{user_id}/prefs" || m.NodeID != "" {
+	if err != nil || m == nil || m.Unlisted || m.Route != "/users/{user_id}/prefs" || m.NodeID != "" {
 		t.Fatalf("user scope resolve: %+v %v", m, err)
+	}
+	// Unlisted route on discovered service is also default-closed (Unlisted=true).
+	m, err = reg.Resolve("DELETE", "/services/api/secret/debug")
+	if err != nil || m == nil || !m.Unlisted {
+		t.Fatalf("expected default-closed on discovered service unlisted route, got %+v %v", m, err)
 	}
 }
 

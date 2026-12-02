@@ -1,5 +1,6 @@
-// Package routes loads operator.yml, merges Plat5 control-plane service/route discovery
-// with built-in core templates, and resolves /services/{service}/{path...} requests.
+// Package routes loads portable operator.yml, merges Plat5 control-plane service/route
+// discovery (GET /internal/services) with service self-description manifests (GET /internal/routes),
+// and enforces default-closed routing for /services/{service}/{path...} requests.
 // Contract: docs/reference/config.md.
 package routes
 
@@ -24,18 +25,25 @@ import (
 const (
 	AuthorizerModeAuthZEN  = "authzen"
 	AuthorizerModeDisabled = "disabled"
-	defaultAuthzTimeout    = 2 * time.Second
+	DefaultAuthzTimeout    = 2 * time.Second
 	maxPolicyClaims        = 32
 )
 
-// Overrides are optional environment overrides layered onto operator.yml.
+// Overrides supplies deployment/env wiring layered onto portable operator.yml (Contract 3).
 type Overrides struct {
-	ControlPlaneURL string
-	AuthorizerMode  string
-	AuthorizerURL   string
+	ControlPlaneURL       string
+	AuthorizerMode        string
+	AuthorizerURL         string
+	AuthorizerTimeout     time.Duration
+	AuthorizerToken       string
+	IdentityURL           string
+	IdentityInternalURL   string
+	AuditInternalURL      string
+	Plat5AuditURL         string
+	Plat5AuditInternalURL string
 }
 
-// Config is the validated operator.yml file.
+// Config is the validated portable operator.yml + deployment env overrides.
 type Config struct {
 	ControlPlaneURL string
 	Services        map[string]*Service
@@ -43,23 +51,26 @@ type Config struct {
 	PolicyClaims    []string
 }
 
-// AuthorizerConfig is the validated authorizer section.
+// AuthorizerConfig is the resolved authorizer configuration.
+// Portable operator.yml declares Mode; URL/Timeout/Token come strictly from env.
 type AuthorizerConfig struct {
-	Mode     string
-	URL      string
-	Timeout  time.Duration
-	TokenEnv string
+	Mode    string
+	URL     string
+	Timeout time.Duration
+	Token   string
 }
 
 // Service is one explicit service entry in operator.yml.
 type Service struct {
-	Name    string
-	Target  *url.URL
-	Timeout time.Duration
-	Routes  []*Route
+	Name                string
+	Target              *url.URL
+	InternalURL         *url.URL
+	Timeout             time.Duration
+	AllowUnlistedRoutes bool
+	Routes              []*Route
 }
 
-// Route is a single compiled route template (for route normalization and node extraction).
+// Route is a single compiled route template (for route matching, normalization, and node extraction).
 type Route struct {
 	Path        string   `yaml:"path"`
 	Methods     []string `yaml:"methods"`
@@ -77,35 +88,31 @@ type segment struct {
 }
 
 var (
-	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	// Unified service_name (Level 3.2): ^[a-z][a-z0-9-]{0,63}$
+	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
 	paramRe  = regexp.MustCompile(`^\{([a-z][a-z0-9_]*)\}$`)
 	dottedRe = regexp.MustCompile(`^\{[^{}]*\.[^{}]*\}$`)
-	claimRe  = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
-	allowed  = map[string]bool{"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+	// Unified permissive claim key regex (Level 3.1): supports Auth0 URI claims & Cognito keys.
+	claimRe = regexp.MustCompile(`^[\x21-\x7e]{1,256}$`)
+	allowed = map[string]bool{"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 )
 
 type rawFile struct {
-	ControlPlane *rawControlPlane       `yaml:"control_plane"`
 	Services     map[string]*rawService `yaml:"services"`
 	Authorizer   *rawAuthorizer         `yaml:"authorizer"`
 	PolicyClaims []string               `yaml:"policy_claims"`
 }
 
-type rawControlPlane struct {
-	URL string `yaml:"url"`
-}
-
 type rawService struct {
-	URL     string   `yaml:"url"`
-	Timeout string   `yaml:"timeout"`
-	Routes  []*Route `yaml:"routes"`
+	URL                 string   `yaml:"url"`
+	InternalURL         string   `yaml:"internal_url"`
+	Timeout             string   `yaml:"timeout"`
+	AllowUnlistedRoutes bool     `yaml:"allow_unlisted_routes"`
+	Routes              []*Route `yaml:"routes"`
 }
 
 type rawAuthorizer struct {
-	Mode     string `yaml:"mode"`
-	URL      string `yaml:"url"`
-	Timeout  string `yaml:"timeout"`
-	TokenEnv string `yaml:"token_env"`
+	Mode string `yaml:"mode"`
 }
 
 func Load(path string, ov Overrides) (*Config, error) {
@@ -130,24 +137,25 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 		}
 	}
 
+	authzTimeout := ov.AuthorizerTimeout
+	if authzTimeout <= 0 {
+		authzTimeout = DefaultAuthzTimeout
+	}
+
 	cfg := &Config{
 		Services: map[string]*Service{},
 		Authorizer: AuthorizerConfig{
 			Mode:    AuthorizerModeAuthZEN,
-			Timeout: defaultAuthzTimeout,
+			URL:     strings.TrimSpace(ov.AuthorizerURL),
+			Timeout: authzTimeout,
+			Token:   ov.AuthorizerToken,
 		},
 	}
 
-	if file.ControlPlane != nil {
-		cfg.ControlPlaneURL = strings.TrimSpace(file.ControlPlane.URL)
-	}
 	if ov.ControlPlaneURL != "" {
-		cfg.ControlPlaneURL = strings.TrimSpace(ov.ControlPlaneURL)
-	}
-	if cfg.ControlPlaneURL != "" {
-		u, err := parseBaseURL(cfg.ControlPlaneURL)
+		u, err := parseBaseURL(strings.TrimSpace(ov.ControlPlaneURL))
 		if err != nil {
-			return nil, fmt.Errorf("control_plane.url: %w", err)
+			return nil, fmt.Errorf("CONTROL_PLANE_URL: %w", err)
 		}
 		cfg.ControlPlaneURL = strings.TrimRight(u.String(), "/")
 	}
@@ -156,36 +164,24 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 		if m := strings.TrimSpace(file.Authorizer.Mode); m != "" {
 			cfg.Authorizer.Mode = m
 		}
-		cfg.Authorizer.URL = strings.TrimSpace(file.Authorizer.URL)
-		if t := strings.TrimSpace(file.Authorizer.Timeout); t != "" {
-			d, err := time.ParseDuration(t)
-			if err != nil || d <= 0 {
-				return nil, fmt.Errorf("authorizer.timeout: must be a positive duration such as 2s")
-			}
-			cfg.Authorizer.Timeout = d
-		}
-		cfg.Authorizer.TokenEnv = strings.TrimSpace(file.Authorizer.TokenEnv)
 	}
 	if ov.AuthorizerMode != "" {
 		cfg.Authorizer.Mode = strings.TrimSpace(ov.AuthorizerMode)
 	}
-	if ov.AuthorizerURL != "" {
-		cfg.Authorizer.URL = strings.TrimSpace(ov.AuthorizerURL)
-	}
 	switch cfg.Authorizer.Mode {
 	case AuthorizerModeAuthZEN:
 		if cfg.Authorizer.URL == "" {
-			return nil, errors.New("authorizer.url is required when authorizer.mode is authzen")
+			return nil, errors.New("AUTHORIZER_URL is required when authorizer.mode is authzen")
 		}
 		u, err := parseBaseURL(cfg.Authorizer.URL)
 		if err != nil {
-			return nil, fmt.Errorf("authorizer.url: %w", err)
+			return nil, fmt.Errorf("AUTHORIZER_URL: %w", err)
 		}
 		cfg.Authorizer.URL = strings.TrimRight(u.String(), "/")
 	case AuthorizerModeDisabled:
 		if cfg.Authorizer.URL != "" {
 			if _, err := parseBaseURL(cfg.Authorizer.URL); err != nil {
-				return nil, fmt.Errorf("authorizer.url: %w", err)
+				return nil, fmt.Errorf("AUTHORIZER_URL: %w", err)
 			}
 		}
 	default:
@@ -199,7 +195,7 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 	for _, c := range file.PolicyClaims {
 		c = strings.TrimSpace(c)
 		if !claimRe.MatchString(c) {
-			return nil, fmt.Errorf("policy_claims: invalid claim path %q", c)
+			return nil, fmt.Errorf("policy_claims: invalid claim key %q", c)
 		}
 		if !seenClaim[c] {
 			seenClaim[c] = true
@@ -215,21 +211,29 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 
 	for _, name := range names {
 		raw := file.Services[name]
-		if !nameRe.MatchString(name) || len(name) > audit.MaxServiceLen {
-			return nil, fmt.Errorf("services.%s: name must match %s and be at most %d bytes", name, nameRe, audit.MaxServiceLen)
+		if !nameRe.MatchString(name) {
+			return nil, fmt.Errorf("services.%s: name must match %s", name, nameRe)
 		}
 		if raw == nil {
-			return nil, fmt.Errorf("services.%s: empty", name)
+			raw = &rawService{}
 		}
-		svc := &Service{Name: name}
+		svc := &Service{
+			Name:                name,
+			AllowUnlistedRoutes: raw.AllowUnlistedRoutes,
+		}
 		if uStr := strings.TrimSpace(raw.URL); uStr != "" {
 			u, err := parseURL(uStr)
 			if err != nil {
 				return nil, fmt.Errorf("services.%s.url: %w", name, err)
 			}
 			svc.Target = u
-		} else if cfg.ControlPlaneURL == "" {
-			return nil, fmt.Errorf("services.%s.url: required when control_plane.url is not configured", name)
+		}
+		if iuStr := strings.TrimSpace(raw.InternalURL); iuStr != "" {
+			u, err := parseBaseURL(iuStr)
+			if err != nil {
+				return nil, fmt.Errorf("services.%s.internal_url: %w", name, err)
+			}
+			svc.InternalURL = u
 		}
 		if raw.Timeout != "" {
 			d, err := time.ParseDuration(raw.Timeout)
@@ -257,19 +261,72 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 		cfg.Services[name] = svc
 	}
 
+	// Apply environment URL overrides for core services so operator.yml can stay portable.
+	if err := applyEnvServiceURL(cfg, "identity", ov.IdentityURL, ov.IdentityInternalURL); err != nil {
+		return nil, err
+	}
+	if err := applyEnvServiceURL(cfg, "audit", ov.Plat5AuditURL, ov.Plat5AuditInternalURL); err != nil {
+		return nil, err
+	}
+	if err := applyEnvServiceURL(cfg, "operator-audit", "", ov.AuditInternalURL); err != nil {
+		return nil, err
+	}
+
+	for name, svc := range cfg.Services {
+		if svc.Target == nil && cfg.ControlPlaneURL == "" {
+			return nil, fmt.Errorf("services.%s.url: required when CONTROL_PLANE_URL is not configured", name)
+		}
+	}
+
 	if len(cfg.Services) == 0 && cfg.ControlPlaneURL == "" {
-		return nil, errors.New("at least one service or control_plane.url is required")
+		return nil, errors.New("at least one service or CONTROL_PLANE_URL is required")
 	}
 
 	return cfg, nil
 }
 
-// IdentityURL returns services.identity.url if explicitly configured, else "".
+func applyEnvServiceURL(cfg *Config, service, publicURL, internalURL string) error {
+	svc, exists := cfg.Services[service]
+	if publicURL != "" {
+		u, err := parseURL(strings.TrimRight(publicURL, "/"))
+		if err != nil {
+			return fmt.Errorf("%s URL override: %w", service, err)
+		}
+		if !exists {
+			svc = &Service{Name: service}
+			cfg.Services[service] = svc
+			exists = true
+		}
+		svc.Target = u
+	}
+	if internalURL != "" && exists {
+		u, err := parseBaseURL(strings.TrimRight(internalURL, "/"))
+		if err != nil {
+			return fmt.Errorf("%s internal URL override: %w", service, err)
+		}
+		svc.InternalURL = u
+	}
+	return nil
+}
+
+// IdentityURL returns services.identity.url if configured, else "".
 func (c *Config) IdentityURL() string {
 	if s, ok := c.Services["identity"]; ok && s.Target != nil {
 		return s.Target.String()
 	}
 	return ""
+}
+
+// ManifestURLs returns serviceName -> internal base URL for every service configured for
+// GET /internal/routes self-discovery.
+func (c *Config) ManifestURLs() map[string]string {
+	out := make(map[string]string)
+	for name, svc := range c.Services {
+		if svc.InternalURL != nil {
+			out[name] = strings.TrimRight(svc.InternalURL.String(), "/")
+		}
+	}
+	return out
 }
 
 func parseURL(raw string) (*url.URL, error) {
@@ -388,7 +445,7 @@ func (r *Route) match(method string, segs []string) (map[string]string, bool) {
 	return params, true
 }
 
-// Resolution is the resolved target and optional matched route metadata for a
+// Resolution is the resolved target and matched route metadata for a
 // /services/{service}/{upstream_path...} request.
 type Resolution struct {
 	Service      string
@@ -396,22 +453,30 @@ type Resolution struct {
 	Timeout      time.Duration
 	UpstreamPath string
 	// Route is the matched template (e.g. "/projects/{project_id}/tasks"), or "" for an unlisted path.
-	Route       string
+	Route string
+	// Unlisted is true when no route template matched and the service did not opt into allow_unlisted_routes.
+	// The gateway answers 404 Not Found (default-closed) while still recording the service in the rejected audit event.
+	Unlisted    bool
 	Params      map[string]string
 	NodeID      string
 	Permissions []string
 }
 
-// Registry merges explicit operator.yml services, control-plane discovery, and built-in
-// core templates. Safe for concurrent reads and atomic config/snapshot updates.
+// Registry merges explicit operator.yml services, service self-description manifests
+// (GET /internal/routes), and control-plane service discovery (GET /internal/services).
+// Safe for concurrent reads and atomic updates.
 type Registry struct {
-	mu   sync.RWMutex
-	cfg  *Config
-	snap *ControlPlaneSnapshot
+	mu        sync.RWMutex
+	cfg       *Config
+	snap      *ControlPlaneSnapshot
+	manifests map[string][]*Route
 }
 
 func NewRegistry(cfg *Config) *Registry {
-	return &Registry{cfg: cfg}
+	return &Registry{
+		cfg:       cfg,
+		manifests: map[string][]*Route{},
+	}
 }
 
 func (r *Registry) SetConfig(cfg *Config) {
@@ -423,6 +488,24 @@ func (r *Registry) SetConfig(cfg *Config) {
 func (r *Registry) SetControlPlane(snap *ControlPlaneSnapshot) {
 	r.mu.Lock()
 	r.snap = snap
+	r.mu.Unlock()
+}
+
+// ControlPlaneReady reports whether at least one control-plane snapshot has been received.
+func (r *Registry) ControlPlaneReady() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.snap != nil
+}
+
+// SetServiceManifest atomically replaces the discovered GET /internal/routes manifest for service.
+func (r *Registry) SetServiceManifest(service string, routes []*Route) {
+	r.mu.Lock()
+	if len(routes) == 0 {
+		delete(r.manifests, service)
+	} else {
+		r.manifests[service] = routes
+	}
 	r.mu.Unlock()
 }
 
@@ -452,13 +535,14 @@ func (r *Registry) ServiceCount() int {
 }
 
 // Resolve parses /services/{service}/{upstream_path...} and resolves the target service
-// and optional route template. Returns (nil, nil) when the path does not address a known service.
+// and route template. Returns (nil, nil) when the path does not address a known service.
+// When the service is known but no route template matches, Resolution.Unlisted is true
+// unless the service explicitly enabled allow_unlisted_routes: true (default-closed).
 func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 	segs, err := Segments(escapedPath)
 	if err != nil {
 		return nil, err
 	}
-	// Must be /services/{service}/{upstream_path...} (at least 3 segments).
 	if len(segs) < 3 || segs[0] != "services" {
 		return nil, nil
 	}
@@ -466,7 +550,6 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 	if !nameRe.MatchString(service) {
 		return nil, nil
 	}
-	// Preserve exact escaped upstream path by stripping "/services/{service}".
 	prefix := "/services/" + service
 	if !strings.HasPrefix(escapedPath, prefix+"/") {
 		return nil, nil
@@ -476,6 +559,7 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 
 	r.mu.RLock()
 	staticSvc := r.cfg.Services[service]
+	manifestRoutes := r.manifests[service]
 	var cpSvc *DiscoveredService
 	if r.snap != nil {
 		cpSvc = r.snap.Services[service]
@@ -506,15 +590,16 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 		Params:       map[string]string{},
 	}
 
-	// Match templates in priority order: explicit operator.yml -> built-in core -> control-plane.
-	// Built-in templates for identity/audit/operator-audit are kind-agnostic and must not be
-	// shadowed by customer-gateway per-kind routes from the control plane.
+	// Match route templates in priority order:
+	//   1. Explicit operator.yml routes (override escape hatch)
+	//   2. Service self-description manifest (GET /internal/routes)
+	//   3. Control-plane structured catalog (GET /internal/services)
 	var groups [][]*Route
 	if staticSvc != nil && len(staticSvc.Routes) > 0 {
 		groups = append(groups, staticSvc.Routes)
 	}
-	if bi, ok := builtinTemplates[service]; ok {
-		groups = append(groups, bi)
+	if len(manifestRoutes) > 0 {
+		groups = append(groups, manifestRoutes)
 	}
 	if cpSvc != nil && len(cpSvc.Routes) > 0 {
 		groups = append(groups, cpSvc.Routes)
@@ -531,6 +616,11 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 				return res, nil
 			}
 		}
+	}
+
+	// Default-closed: reject unlisted paths unless explicitly opted in.
+	if staticSvc == nil || !staticSvc.AllowUnlistedRoutes {
+		res.Unlisted = true
 	}
 	return res, nil
 }

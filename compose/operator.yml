@@ -1,14 +1,15 @@
-# Dev operator config: core Plat5 services, control-plane discovery, and echo.
-control_plane:
-  url: http://control-plane:5003
-
+# Dev operator config: core Plat5 services (self-discovered via GET /internal/routes),
+# control-plane discovery (CONTROL_PLANE_URL env), and echo.
 services:
   identity:
     url: http://identity:3000
+    internal_url: http://identity:3001
   audit:
     url: http://audit:3002
+    internal_url: http://audit:3003
   operator-audit:
     url: http://operator-audit:5005
+    internal_url: http://operator-audit:8005
   echo:
     url: http://echo:80
     routes:

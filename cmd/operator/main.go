@@ -5,13 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -37,21 +35,14 @@ func main() {
 	}
 }
 
-func buildAuthorizer(cfg routes.AuthorizerConfig, reg *metrics.Registry, getenv func(string) string) (gateway.Authorizer, error) {
+func buildAuthorizer(cfg routes.AuthorizerConfig, reg *metrics.Registry) (gateway.Authorizer, error) {
 	if cfg.Mode == routes.AuthorizerModeDisabled {
 		return nil, nil
-	}
-	var token string
-	if cfg.TokenEnv != "" {
-		token = strings.TrimSpace(getenv(cfg.TokenEnv))
-		if token == "" {
-			return nil, fmt.Errorf("authorizer.token_env: environment variable %s is unset or empty", cfg.TokenEnv)
-		}
 	}
 	return authorizer.New(authorizer.Config{
 		URL:     cfg.URL,
 		Timeout: cfg.Timeout,
-		Token:   token,
+		Token:   cfg.Token,
 		Metrics: reg,
 	}), nil
 }
@@ -78,7 +69,7 @@ func run() error {
 	}
 	log := telem.Logger()
 
-	authzClient, err := buildAuthorizer(fileCfg.Authorizer, reg, os.Getenv)
+	authzClient, err := buildAuthorizer(fileCfg.Authorizer, reg)
 	if err != nil {
 		return err
 	}
@@ -91,17 +82,12 @@ func run() error {
 	}
 	identityURL := resolveIdentityURL(fileCfg)
 
-	verifier := auth.New(auth.Config{
-		Issuer:       cfg.Issuer,
-		JWKSURI:      cfg.JWKSURI,
-		Audiences:    cfg.Audiences,
-		IDClaim:      cfg.IDClaim,
-		EmailClaim:   cfg.EmailClaim,
-		PolicyClaims: fileCfg.PolicyClaims,
-	}, log)
+	verifier := auth.NewMulti(cfg.Issuers, fileCfg.PolicyClaims, nil, log)
 	go verifier.Run(ctx)
 
 	registry := routes.NewRegistry(fileCfg)
+
+	// Control-plane GET /internal/services poller.
 	var (
 		reloadMu     sync.Mutex
 		pollerURL    string
@@ -143,9 +129,50 @@ func run() error {
 		}()
 	}
 	startPoller(fileCfg.ControlPlaneURL)
+
+	// Service self-description GET /internal/routes manifest poller (Contract 6).
+	var (
+		manifestCancel context.CancelFunc
+		manifestDone   chan struct{}
+		manifestGen    atomic.Uint64
+	)
+	stopManifestPoller := func() {
+		manifestGen.Add(1)
+		if manifestCancel != nil {
+			manifestCancel()
+			manifestCancel = nil
+		}
+		if manifestDone != nil {
+			<-manifestDone
+			manifestDone = nil
+		}
+	}
+	startManifestPoller := func(targets map[string]string) {
+		stopManifestPoller()
+		if len(targets) == 0 {
+			return
+		}
+		gen := manifestGen.Add(1)
+		mCtx, mCancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		manifestCancel = mCancel
+		manifestDone = done
+		mp := routes.NewManifestPoller(targets, nil, log, func(service string, list []*routes.Route) {
+			if manifestGen.Load() == gen {
+				registry.SetServiceManifest(service, list)
+			}
+		})
+		go func() {
+			defer close(done)
+			mp.Run(mCtx)
+		}()
+	}
+	startManifestPoller(fileCfg.ManifestURLs())
+
 	defer func() {
 		reloadMu.Lock()
 		stopPoller()
+		stopManifestPoller()
 		reloadMu.Unlock()
 	}()
 
@@ -178,7 +205,7 @@ func run() error {
 		if err != nil {
 			return 0, err
 		}
-		nextAuthz, err := buildAuthorizer(next.Authorizer, reg, os.Getenv)
+		nextAuthz, err := buildAuthorizer(next.Authorizer, reg)
 		if err != nil {
 			return 0, err
 		}
@@ -196,6 +223,7 @@ func run() error {
 		if next.ControlPlaneURL != pollerURL {
 			startPoller(next.ControlPlaneURL)
 		}
+		startManifestPoller(next.ManifestURLs())
 		return registry.ServiceCount(), nil
 	}
 
@@ -226,13 +254,17 @@ func run() error {
 	}
 	internal := &http.Server{
 		Addr:              net.JoinHostPort("", cfg.InternalPort),
-		Handler:           internalRoutes(verifier, reg, reload, log),
+		Handler:           internalRoutes(verifier, registry, reg, reload, log),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
+	issuerNames := make([]string, 0, len(cfg.Issuers))
+	for _, ic := range cfg.Issuers {
+		issuerNames = append(issuerNames, ic.Issuer)
+	}
 	log.Info("starting", "port", cfg.Port, "internal_port", cfg.InternalPort, "services", registry.ServiceCount(),
-		"issuer", cfg.Issuer, "identity", identityURL, "control_plane", fileCfg.ControlPlaneURL)
+		"issuers", issuerNames, "identity", identityURL, "control_plane", fileCfg.ControlPlaneURL)
 	if authzClient != nil {
 		log.Info("authorizer: authzen", "url", fileCfg.Authorizer.URL)
 	} else {
@@ -242,7 +274,7 @@ func run() error {
 		log.Info("upstream request signing: on", "kid", cfg.Signer.KID())
 	}
 	if auditWriter != nil {
-		log.Info("audit: on", "url", cfg.AuditURL)
+		log.Info("audit: sync", "url", cfg.AuditURL)
 	} else {
 		log.Warn("audit: off")
 	}
@@ -280,7 +312,7 @@ func run() error {
 	return err
 }
 
-func internalRoutes(v *auth.Verifier, reg *metrics.Registry, reload func() (int, error), log *slog.Logger) http.Handler {
+func internalRoutes(v *auth.Verifier, registry *routes.Registry, reg *metrics.Registry, reload func() (int, error), log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", reg)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
@@ -288,6 +320,10 @@ func internalRoutes(v *auth.Verifier, reg *metrics.Registry, reload func() (int,
 	})
 	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, _ *http.Request) {
 		if !v.Ready() {
+			httpx.WriteStatus(w, http.StatusServiceUnavailable, "unhealthy")
+			return
+		}
+		if registry != nil && registry.Config().ControlPlaneURL != "" && !registry.ControlPlaneReady() {
 			httpx.WriteStatus(w, http.StatusServiceUnavailable, "unhealthy")
 			return
 		}

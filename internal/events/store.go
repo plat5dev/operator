@@ -241,7 +241,7 @@ func (s *Store) List(ctx context.Context, f Filter) ([]*Event, bool, error) {
 		add("reason = ?", f.Reason)
 	}
 	if f.NodeID != "" {
-		add("node_ids @> ARRAY[?::text]", f.NodeID)
+		add("(node_ids @> ARRAY[?::text] OR created_id = ?)", f.NodeID)
 	}
 	if f.Service != "" {
 		add("service = ?", f.Service)

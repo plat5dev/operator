@@ -8,8 +8,15 @@ CREATE ROLE audit_owner LOGIN PASSWORD :'owner_password';
 CREATE ROLE audit_writer LOGIN PASSWORD :'writer_password';
 CREATE SCHEMA audit AUTHORIZATION audit_owner;
 SQL
-# Dev compose only: the operator IdP's database. Prod has no IdP in this file.
+# Dev compose only: the operator IdP's database + least-privilege auth_owner / auth_app roles.
 if [ -n "${OPERATOR_AUTH_DB:-}" ]; then
   psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
     -c "CREATE DATABASE \"$OPERATOR_AUTH_DB\""
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$OPERATOR_AUTH_DB" \
+    -v auth_owner_pw="${AUTH_OWNER_PASSWORD:-auth_owner}" \
+    -v auth_app_pw="${AUTH_APP_PASSWORD:-auth_app}" <<'SQL'
+CREATE ROLE auth_owner LOGIN PASSWORD :'auth_owner_pw';
+CREATE ROLE auth_app LOGIN PASSWORD :'auth_app_pw';
+CREATE SCHEMA users AUTHORIZATION auth_owner;
+SQL
 fi

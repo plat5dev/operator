@@ -84,7 +84,7 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 
 	for i, c := range req.Checks {
 		m, pathErr := g.registry.Resolve(c.Method, c.Path)
-		if pathErr != nil || m == nil {
+		if pathErr != nil || m == nil || m.Unlisted {
 			results[i] = accessRouteResult{Allowed: false}
 			continue
 		}

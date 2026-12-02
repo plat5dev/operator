@@ -172,12 +172,31 @@ authorizer:
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate identity's GET /internal/routes manifest (Contract 6).
+	_, manifestRoutes, err := routes.ParseRouteManifest([]byte(`{
+		"service": "identity",
+		"routes": [
+			{"path": "/nodes", "methods": ["GET"]},
+			{"path": "/nodes/{node_id}", "methods": ["GET", "PATCH", "DELETE"], "node_param": "node_id"},
+			{"path": "/nodes/{node_id}/children/{kind}", "methods": ["GET", "POST"], "node_param": "node_id"},
+			{"path": "/nodes/{root_id}/members", "methods": ["GET", "POST"], "node_param": "root_id"},
+			{"path": "/nodes/{root_id}/members/{member_id}", "methods": ["GET", "DELETE"], "node_param": "root_id"},
+			{"path": "/users/{user_id}", "methods": ["GET", "PATCH", "DELETE"]},
+			{"path": "/users/{user_id}/nodes", "methods": ["GET"]},
+			{"path": "/members/{member_id}/user", "methods": ["GET"]}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeReg := routes.NewRegistry(cfg)
+	routeReg.SetServiceManifest("identity", manifestRoutes)
 	var logs bytes.Buffer
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
 	g := New(Config{
-		Registry:        routes.NewRegistry(cfg),
+		Registry:        routeReg,
 		Auth:            a,
 		Identity:        fakeIdentity{},
 		Authorizer:      authz,
@@ -456,12 +475,40 @@ func TestActingAsMember(t *testing.T) {
 	checkPlat5(t, up.seen().Header, map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Operator-Id": "op_1"})
 }
 
-func TestUnlistedServicePathForwardsUnscoped(t *testing.T) {
+func TestUnlistedServicePathDefaultClosedAndOptIn(t *testing.T) {
 	up := newUpstream(t, nil)
 	h, _ := setup(t, up.srv.URL, fakeAuth{}, 0)
+	// Default-closed: unlisted path on known service returns 404 without hitting upstream.
 	w := do(h, "GET", "/services/identity/custom/debug", map[string]string{"Authorization": "Bearer good"})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("default-closed status = %d, want 404: %s", w.Code, w.Body)
+	}
+	if up.seen() != nil {
+		t.Fatal("default-closed unlisted path reached upstream")
+	}
+
+	// Explicit opt-in: allow_unlisted_routes: true forwards unscoped.
+	cfg, err := routes.Parse([]byte(`
+services:
+  legacy:
+    url: `+up.srv.URL+`
+    allow_unlisted_routes: true
+authorizer:
+  mode: disabled
+`), routes.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := New(Config{
+		Registry:        routes.NewRegistry(cfg),
+		Auth:            fakeAuth{},
+		Identity:        fakeIdentity{},
+		UpstreamTimeout: 5 * time.Second,
+		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	w = do(gw, "GET", "/services/legacy/custom/debug", map[string]string{"Authorization": "Bearer good"})
 	if w.Code != http.StatusTeapot {
-		t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+		t.Fatalf("opt-in status = %d, body = %s", w.Code, w.Body)
 	}
 	if up.seen().Path != "/custom/debug" {
 		t.Fatalf("upstream path = %q", up.seen().Path)
@@ -660,7 +707,7 @@ func TestGatewayMetricsNormalizeMethodAndRoute(t *testing.T) {
 	reg.ServeHTTP(m, httptest.NewRequest("GET", "/metrics", nil))
 	body := m.Body.String()
 	for _, want := range []string{
-		`http_requests_total{method="OTHER",route="unmatched",status="418"} 1`,
+		`http_requests_total{method="OTHER",route="unmatched",status="404"} 1`,
 		`http_requests_total{method="GET",route="unmatched",status="404"} 1`,
 	} {
 		if !strings.Contains(body, want) {

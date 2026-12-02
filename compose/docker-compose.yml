@@ -19,16 +19,23 @@ services:
       - "127.0.0.1:8004:8004"
     environment:
       CONFIG_FILE: /etc/operator/operator.yml
+      CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-http://control-plane:5003}
       IDENTITY_URL: http://identity:3000
-      # Plat5 Auth as the operator IdP: the operator id is its user id, and the email is
-      # in the token because operator-auth sets AUTH_TOKEN_EMAIL.
+      IDENTITY_INTERNAL_URL: http://identity:3001
+      PLAT5_AUDIT_URL: http://audit:3002
+      PLAT5_AUDIT_INTERNAL_URL: http://audit:3003
+      # Plat5 Auth as the operator IdP (emits verified email by default).
       AUTH_ISSUER: http://localhost:5411
       AUTH_JWKS_URI: http://operator-auth:5000/.well-known/jwks.json
       AUTH_ALLOWED_AUDIENCES: operator-console
       AUTH_OPERATOR_ID_CLAIM: sub
       AUTH_OPERATOR_EMAIL_CLAIM: email
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:5412}
+      AUDIT_MODE: sync
       AUDIT_URL: http://operator-audit:8005
+      AUTHORIZER_URL: ${AUTHORIZER_URL:-}
+      AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
+      AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       OTEL_METRIC_EXPORT_INTERVAL: "10000"
       OTEL_SERVICE_NAME: operator
@@ -102,6 +109,8 @@ services:
       AUDIT_OWNER_PASSWORD: audit_owner
       AUDIT_WRITER_PASSWORD: audit_writer
       OPERATOR_AUTH_DB: operator_auth
+      AUTH_OWNER_PASSWORD: auth_owner
+      AUTH_APP_PASSWORD: auth_app
     volumes:
       - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-audit-roles.sh:ro
       - operator-postgres:/var/lib/postgresql/data
@@ -111,6 +120,17 @@ services:
       timeout: 5s
       retries: 10
 
+  operator-auth-migrate:
+    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.5.1}
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://auth_owner:auth_owner@operator-postgres:5432/operator_auth?sslmode=disable
+      APP_ROLE: auth_app
+    depends_on:
+      operator-postgres:
+        condition: service_healthy
+    restart: "no"
+
   # The operator IdP: Plat5 Auth in dev mode, its own issuer and database. Never the
   # customer issuer (docs/reference/idp.md).
   operator-auth:
@@ -118,22 +138,23 @@ services:
     ports:
       - "5411:5000"
     environment:
-      DATABASE_URL: postgres://postgres:postgres@operator-postgres:5432/operator_auth?sslmode=disable
+      DATABASE_URL: postgres://auth_app:auth_app@operator-postgres:5432/operator_auth?sslmode=disable
       INTERNAL_PORT: 5001
       PUBLIC_ISSUER_URL: http://localhost:5411
       AUTH_DISPLAY_NAME: Plat5 operator
       AUTH_ALLOWED_CLIENTS: operator-console
       AUTH_ALLOWED_REDIRECT_URIS: http://localhost:5412/callback
       AUTH_ALLOWED_ORIGINS: http://localhost:5412
-      AUTH_TOKEN_EMAIL: "true"
       # Dev only: POST /dev/token, and a password login.
       AUTH_DEV_MODE: "true"
       AUTH_DEV_USERS: operator@example.com:password
     depends_on:
       operator-postgres:
         condition: service_healthy
+      operator-auth-migrate:
+        condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "bun", "-e", "fetch('http://localhost:5001/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:5001/health/ready"]
       interval: 5s
       timeout: 5s
       retries: 12

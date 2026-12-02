@@ -115,6 +115,9 @@ func TestReloadSwapsServices(t *testing.T) {
 services:
   app1:
     url: %s
+    routes:
+      - path: /ping
+        methods: [GET]
 authorizer:
   mode: disabled
 `, upstream.URL)), routes.Overrides{})
@@ -140,6 +143,9 @@ authorizer:
 	if code := call("/services/app1/ping"); code != http.StatusOK {
 		t.Fatalf("app1 = %d, want 200", code)
 	}
+	if code := call("/services/app1/unlisted"); code != http.StatusNotFound {
+		t.Fatalf("app1 unlisted = %d, want 404 (default-closed)", code)
+	}
 	if code := call("/services/app2/ping"); code != http.StatusNotFound {
 		t.Fatalf("app2 before reload = %d, want 404", code)
 	}
@@ -148,6 +154,7 @@ authorizer:
 services:
   app2:
     url: %s
+    allow_unlisted_routes: true
 authorizer:
   mode: disabled
 `, upstream.URL)), routes.Overrides{})

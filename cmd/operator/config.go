@@ -9,29 +9,30 @@ import (
 	"strings"
 	"time"
 
+	"github.com/plat5dev/operator/internal/auth"
 	"github.com/plat5dev/operator/internal/gateway"
 	"github.com/plat5dev/operator/internal/routes"
 )
 
 // config is the gateway's environment. Contract: docs/reference/env.md.
 type config struct {
-	Port            string
-	InternalPort    string
-	ConfigFile      string
-	ControlPlaneURL string
-	AuthorizerMode  string
-	AuthorizerURL   string
-	// IdentityURL is Plat5 identity's public base URL. Falls back to services.identity.url.
-	IdentityURL     string
-	Issuer          string
-	JWKSURI         string
-	Audiences       []string
-	IDClaim         string
-	EmailClaim      string
-	AllowedOrigins  []string
-	TrustedProxies  []netip.Prefix
-	UpstreamTimeout time.Duration
-	// AuditURL is operator-audit's internal base URL. Empty when audit is off.
+	Port                  string
+	InternalPort          string
+	ConfigFile            string
+	ControlPlaneURL       string
+	AuthorizerMode        string
+	AuthorizerURL         string
+	AuthorizerTimeout     time.Duration
+	AuthorizerToken       string
+	IdentityURL           string
+	IdentityInternalURL   string
+	Plat5AuditURL         string
+	Plat5AuditInternalURL string
+	Issuers               []auth.IssuerConfig
+	AllowedOrigins        []string
+	TrustedProxies        []netip.Prefix
+	UpstreamTimeout       time.Duration
+	// AuditURL is operator-audit's internal base URL. Empty when AUDIT_MODE=off.
 	AuditURL string
 	// Signer signs outgoing upstream requests when UPSTREAM_SIGNING_KEY is set.
 	Signer *gateway.Signer
@@ -39,10 +40,25 @@ type config struct {
 
 func (c config) overrides() routes.Overrides {
 	return routes.Overrides{
-		ControlPlaneURL: c.ControlPlaneURL,
-		AuthorizerMode:  c.AuthorizerMode,
-		AuthorizerURL:   c.AuthorizerURL,
+		ControlPlaneURL:       c.ControlPlaneURL,
+		AuthorizerMode:        c.AuthorizerMode,
+		AuthorizerURL:         c.AuthorizerURL,
+		AuthorizerTimeout:     c.AuthorizerTimeout,
+		AuthorizerToken:       c.AuthorizerToken,
+		IdentityURL:           c.IdentityURL,
+		IdentityInternalURL:   c.IdentityInternalURL,
+		AuditInternalURL:      c.AuditURL,
+		Plat5AuditURL:         c.Plat5AuditURL,
+		Plat5AuditInternalURL: c.Plat5AuditInternalURL,
 	}
+}
+
+var singleIssuerEnvVars = []string{
+	"AUTH_ISSUER",
+	"AUTH_JWKS_URI",
+	"AUTH_ALLOWED_AUDIENCES",
+	"AUTH_OPERATOR_ID_CLAIM",
+	"AUTH_OPERATOR_EMAIL_CLAIM",
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -53,42 +69,64 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return def
 	}
 	c := config{
-		Port:            get("PORT", "5004"),
-		InternalPort:    get("INTERNAL_PORT", "8004"),
-		ConfigFile:      get("CONFIG_FILE", "operator.yml"),
-		ControlPlaneURL: strings.TrimRight(get("CONTROL_PLANE_URL", ""), "/"),
-		AuthorizerMode:  get("AUTHORIZER_MODE", ""),
-		AuthorizerURL:   strings.TrimRight(get("AUTHORIZER_URL", ""), "/"),
-		IdentityURL:     strings.TrimRight(get("IDENTITY_URL", ""), "/"),
-		Issuer:          get("AUTH_ISSUER", ""),
-		JWKSURI:         get("AUTH_JWKS_URI", ""),
-		Audiences:       list(getenv("AUTH_ALLOWED_AUDIENCES")),
-		IDClaim:         get("AUTH_OPERATOR_ID_CLAIM", "sub"),
-		EmailClaim:      get("AUTH_OPERATOR_EMAIL_CLAIM", "email"),
+		Port:                  get("PORT", "5004"),
+		InternalPort:          get("INTERNAL_PORT", "8004"),
+		ConfigFile:            get("CONFIG_FILE", "operator.yml"),
+		ControlPlaneURL:       strings.TrimRight(get("CONTROL_PLANE_URL", ""), "/"),
+		AuthorizerMode:        get("AUTHORIZER_MODE", ""),
+		AuthorizerURL:         strings.TrimRight(get("AUTHORIZER_URL", ""), "/"),
+		AuthorizerToken:       strings.TrimSpace(getenv("AUTHORIZER_TOKEN")),
+		IdentityURL:           strings.TrimRight(get("IDENTITY_URL", ""), "/"),
+		IdentityInternalURL:   strings.TrimRight(get("IDENTITY_INTERNAL_URL", ""), "/"),
+		Plat5AuditURL:         strings.TrimRight(get("PLAT5_AUDIT_URL", ""), "/"),
+		Plat5AuditInternalURL: strings.TrimRight(get("PLAT5_AUDIT_INTERNAL_URL", ""), "/"),
 	}
 	var errs []error
-	if c.Issuer == "" {
-		errs = append(errs, errors.New("AUTH_ISSUER is required"))
-	} else {
-		u, err := url.Parse(c.Issuer)
-		hasForbidden := u != nil && (u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.Issuer, "#") || u.User != nil)
-		if c.JWKSURI == "" {
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || hasForbidden {
-				errs = append(errs, errors.New("AUTH_ISSUER must be an http or https URL with no query, fragment, or userinfo when AUTH_JWKS_URI is unset"))
+
+	// Multi-issuer IDP_CONFIG_FILE (Contract 2) vs single-issuer AUTH_* env shorthand.
+	idpFile := strings.TrimSpace(getenv("IDP_CONFIG_FILE"))
+	if idpFile != "" {
+		var conflicts []string
+		for _, k := range singleIssuerEnvVars {
+			if strings.TrimSpace(getenv(k)) != "" {
+				conflicts = append(conflicts, k)
 			}
-		} else if err == nil && hasForbidden {
-			errs = append(errs, errors.New("AUTH_ISSUER must not contain query, fragment, or userinfo"))
+		}
+		if len(conflicts) > 0 {
+			errs = append(errs, fmt.Errorf("IDP_CONFIG_FILE cannot be combined with %s", strings.Join(conflicts, ", ")))
+		} else {
+			issuers, err := auth.LoadIDPConfigFile(idpFile)
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				c.Issuers = issuers
+			}
+		}
+	} else {
+		issuer := get("AUTH_ISSUER", "")
+		jwksURI := get("AUTH_JWKS_URI", "")
+		audiences := list(getenv("AUTH_ALLOWED_AUDIENCES"))
+		idClaim := get("AUTH_OPERATOR_ID_CLAIM", "sub")
+		emailClaim := get("AUTH_OPERATOR_EMAIL_CLAIM", "email")
+		if issuer == "" {
+			errs = append(errs, errors.New("AUTH_ISSUER (or IDP_CONFIG_FILE) is required"))
+		} else {
+			ic := auth.IssuerConfig{
+				Issuer:       issuer,
+				JWKSURI:      jwksURI,
+				Audiences:    audiences,
+				SubjectClaim: idClaim,
+				EmailClaim:   &emailClaim,
+			}
+			norm, err := auth.ValidateIssuerConfig(ic, "AUTH")
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				c.Issuers = []auth.IssuerConfig{norm}
+			}
 		}
 	}
-	if c.JWKSURI != "" {
-		if u, err := url.Parse(c.JWKSURI); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-			u.Fragment != "" || strings.Contains(c.JWKSURI, "#") || u.User != nil {
-			errs = append(errs, errors.New("AUTH_JWKS_URI must be an http or https URL"))
-		}
-	}
-	if len(c.Audiences) == 0 {
-		errs = append(errs, errors.New("AUTH_ALLOWED_AUDIENCES is required"))
-	}
+
 	if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
 		errs = append(errs, errors.New("PORT must be a port number"))
 	} else {
@@ -99,11 +137,19 @@ func loadConfig(getenv func(string) string) (config, error) {
 	} else {
 		c.InternalPort = strconv.Itoa(p)
 	}
+
+	authzTimeout, err := time.ParseDuration(get("AUTHORIZER_TIMEOUT", routes.DefaultAuthzTimeout.String()))
+	if err != nil || authzTimeout <= 0 {
+		errs = append(errs, errors.New("AUTHORIZER_TIMEOUT must be a positive duration such as 2s"))
+	}
+	c.AuthorizerTimeout = authzTimeout
+
 	timeout, err := time.ParseDuration(get("UPSTREAM_TIMEOUT", "30s"))
 	if err != nil || timeout <= 0 {
 		errs = append(errs, errors.New("UPSTREAM_TIMEOUT must be a positive duration such as 30s"))
 	}
 	c.UpstreamTimeout = timeout
+
 	for _, o := range list(getenv("CORS_ALLOWED_ORIGINS")) {
 		origin, err := parseOrigin(o)
 		if err != nil {
@@ -118,23 +164,35 @@ func loadConfig(getenv func(string) string) (config, error) {
 	} else {
 		c.TrustedProxies = trusted
 	}
-	if c.IdentityURL != "" {
-		if u, err := url.Parse(c.IdentityURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
-			u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			errs = append(errs, errors.New("IDENTITY_URL must be an http or https URL"))
+
+	for name, raw := range map[string]string{
+		"IDENTITY_URL":             c.IdentityURL,
+		"IDENTITY_INTERNAL_URL":    c.IdentityInternalURL,
+		"PLAT5_AUDIT_URL":          c.Plat5AuditURL,
+		"PLAT5_AUDIT_INTERNAL_URL": c.Plat5AuditInternalURL,
+	} {
+		if raw != "" {
+			if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
+				u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+				errs = append(errs, fmt.Errorf("%s must be an http or https URL", name))
+			}
 		}
 	}
-	switch get("AUDIT_ENABLED", "true") {
-	case "true":
+
+	// Contract 3: AUDIT_MODE (sync | off, default sync) replaces AUDIT_ENABLED.
+	switch get("AUDIT_MODE", "sync") {
+	case "sync":
 		c.AuditURL = strings.TrimRight(get("AUDIT_URL", ""), "/")
 		if u, err := url.Parse(c.AuditURL); c.AuditURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") ||
 			u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			errs = append(errs, errors.New("AUDIT_URL must be an http or https URL unless AUDIT_ENABLED=false"))
+			errs = append(errs, errors.New("AUDIT_URL must be an http or https URL unless AUDIT_MODE=off"))
 		}
-	case "false":
+	case "off":
+		c.AuditURL = ""
 	default:
-		errs = append(errs, errors.New("AUDIT_ENABLED must be true or false"))
+		errs = append(errs, errors.New(`AUDIT_MODE must be "sync" or "off"`))
 	}
+
 	signingKey := get("UPSTREAM_SIGNING_KEY", "")
 	signingKID := get("UPSTREAM_SIGNING_KEY_ID", "")
 	switch {
