@@ -246,7 +246,7 @@ func TestAuditNoResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
-	l.Close()
+	_ = l.Close()
 	rec := &recordingAudit{}
 	h, _ := setupWith(t, "http://"+addr, fakeAuth{}, 0, rec, nil)
 	w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good"})

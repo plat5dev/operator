@@ -364,7 +364,7 @@ func (st *issuerState) fetchJWKS(ctx context.Context, jwksURI string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, fmt.Errorf("jwks: status %d", res.StatusCode)

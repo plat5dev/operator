@@ -139,11 +139,11 @@ func run(cmd string, args []string, log *slog.Logger) error {
 			return err
 		}
 		defer pool.Close()
-		return serve(ctx, stop, cfg, pool, log)
+		return serve(ctx, stop, cfg, pool)
 	}
 }
 
-func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpool.Pool, log *slog.Logger) error {
+func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpool.Pool) error {
 	// The role that serves can change no history (docs/internals/audit-storage.md#roles).
 	if err := db.CheckWriter(ctx, pool); err != nil {
 		return err
@@ -157,7 +157,7 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	if err != nil {
 		return err
 	}
-	log = telem.Logger()
+	log := telem.Logger()
 
 	store := events.NewStoreWithMetrics(pool, reg)
 	if err := store.EnsureAround(ctx, time.Now()); err != nil {

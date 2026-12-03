@@ -246,7 +246,7 @@ func (c *Client) post(ctx context.Context, path, requestID string, body []byte) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, res.StatusCode)

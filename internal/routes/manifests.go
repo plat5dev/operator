@@ -197,7 +197,7 @@ func (p *ManifestPoller) fetchOne(ctx context.Context, baseURL string) ([]*Route
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, fmt.Errorf("status %d", res.StatusCode)

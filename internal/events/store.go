@@ -196,7 +196,7 @@ func (s *Store) ApplyOutcome(ctx context.Context, requestID string, out *Outcome
 	if err != nil {
 		return false, fmt.Errorf("apply outcome: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	tag, err := tx.Exec(ctx, `
 		UPDATE audit_events

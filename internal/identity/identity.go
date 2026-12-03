@@ -168,7 +168,7 @@ func (c *Client) get(ctx context.Context, path, requestID string, dst any) (int,
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxBody))
 		return res.StatusCode, nil

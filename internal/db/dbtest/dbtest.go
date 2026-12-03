@@ -78,7 +78,7 @@ func Create(adminURL string) (DB, error) {
 	if err != nil {
 		return DB{}, err
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 
 	var b [6]byte
 	_, _ = rand.Read(b[:])
@@ -124,7 +124,7 @@ func (d DB) Drop() error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close(ctx)
+	defer func() { _ = conn.Close(ctx) }()
 	var firstErr error
 	for _, stmt := range []string{
 		"DROP DATABASE IF EXISTS " + d.dbName + " WITH (FORCE)",

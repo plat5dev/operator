@@ -593,7 +593,7 @@ func TestUpstreamDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
-	l.Close()
+	_ = l.Close()
 	h, _ := setup(t, "http://"+addr, fakeAuth{}, 0)
 	w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good"})
 	if w.Code != 502 || decode(t, w).Error.Code != "SERVICE_UNAVAILABLE" {
