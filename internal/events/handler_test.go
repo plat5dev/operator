@@ -25,12 +25,18 @@ type faultStore struct {
 	err error
 }
 
-func (f *faultStore) CreateIntent(context.Context, *Intent) (bool, error)         { return false, f.err }
-func (f *faultStore) ApplyOutcome(context.Context, string, *Outcome) (bool, error) { return false, f.err }
-func (f *faultStore) List(context.Context, Filter) ([]*Event, bool, error)        { return nil, false, f.err }
-func (f *faultStore) ExportHead(context.Context) (Cursor, error)                  { return Cursor{}, f.err }
-func (f *faultStore) ExportStatus(context.Context) (ExportStatus, error)          { return ExportStatus{}, f.err }
-func (f *faultStore) Export(context.Context, Cursor, int) ([]*Event, bool, error) { return nil, false, f.err }
+func (f *faultStore) CreateIntent(context.Context, *Intent) (bool, error) { return false, f.err }
+func (f *faultStore) ApplyOutcome(context.Context, string, *Outcome) (bool, error) {
+	return false, f.err
+}
+func (f *faultStore) List(context.Context, Filter) ([]*Event, bool, error) { return nil, false, f.err }
+func (f *faultStore) ExportHead(context.Context) (Cursor, error)           { return Cursor{}, f.err }
+func (f *faultStore) ExportStatus(context.Context) (ExportStatus, error) {
+	return ExportStatus{}, f.err
+}
+func (f *faultStore) Export(context.Context, Cursor, int) ([]*Event, bool, error) {
+	return nil, false, f.err
+}
 
 func newHandlerMux(s store, fixedNow time.Time) (*Handler, http.Handler) {
 	h := NewHandler(s, slog.New(slog.NewTextHandler(io.Discard, nil)))

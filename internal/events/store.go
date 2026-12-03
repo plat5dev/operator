@@ -39,11 +39,11 @@ type Store struct {
 	pool           *pgxpool.Pool
 	exportNotifier func()
 
-	dbOpsTotal       *metrics.Counter
-	dbOpsErrors      *metrics.Counter
-	dbOpsDuration    *metrics.Histogram
-	stalePending     *metrics.Gauge
-	staleFinalized   *metrics.Counter
+	dbOpsTotal     *metrics.Counter
+	dbOpsErrors    *metrics.Counter
+	dbOpsDuration  *metrics.Histogram
+	stalePending   *metrics.Gauge
+	staleFinalized *metrics.Counter
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {

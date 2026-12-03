@@ -216,8 +216,8 @@ func NewSignerFromSeed(plane, seedB64URL, kid string) (*Signer, error) {
 	return &Signer{plane: plane, kid: kid, priv: key}, nil
 }
 
-func (s *Signer) KID() string                { return s.kid }
-func (s *Signer) Plane() string              { return s.plane }
+func (s *Signer) KID() string                  { return s.kid }
+func (s *Signer) Plane() string                { return s.plane }
 func (s *Signer) PublicKey() ed25519.PublicKey { return s.priv.Public().(ed25519.PublicKey) }
 
 // SignNow produces the X-Plat5-Signature v2 header value using the current UTC wall clock.
