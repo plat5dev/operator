@@ -76,11 +76,11 @@ On operator-audit's public port, reached through the gateway at `GET /services/o
 
 | Query | |
 |-------|--|
-| `limit`, `starting_after` | As Plat5's lists (Plat5 `docs/reference/lists.md`): default 50, max 100, over-max clamped; `starting_after` is the last `id` of the previous page, a lowercase ULID |
+| `limit`, `starting_after` | As Plat5's lists (Plat5 `docs/reference/standards.md`): default 50, max 100, over-max clamped; `starting_after` is the last `id` of the previous page, a lowercase ULID |
 | `operator_id` | The acting operator |
 | `acting_as_member_id` | The member acted as |
 | `reason` | Exact match on `reason` |
-| `node_id` | Events on this node or below it: any event whose `nodes` contains it |
+| `node_id` | Events on this node or below it: any event whose `nodes` contains it **or** whose `created_id` equals it |
 | `service`, `method`, `outcome`, `request_id`, `created_id` | Exact match |
 | `status` | HTTP status code (integer 100–599) |
 | `route` | Exact template, e.g. `/nodes/{node_id}/bindings` |
@@ -145,14 +145,14 @@ PATCH /internal/events/{request_id}
 
 ### Export
 
-Deployment-wide long-polled cursor feed of finalized operator audit events in strictly monotonic commit order, for external SIEM shipping and WORM archival (`GET /internal/events`). Follows the same long-poll contract as Plat5's audit export feed (non-5xx polls stay off request logs).
+Deployment-wide long-polled cursor feed of finalized operator audit events in strictly monotonic Postgres commit-visibility order, for external SIEM shipping and WORM archival (`GET /internal/events`). Follows the same long-poll contract and opaque cursor format as Plat5's audit export feed (non-5xx polls stay off request logs).
 
 ```
-GET /internal/events?after=6&limit=100
+GET /internal/events?after=1:1042:6&limit=100
 → 200
 {
   "audit_events": [
-    { "seq": "7", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
+    { "seq": "1:1043:7", "id": "01ja2z6q…", "occurred_at": "…", "request_id": "…", "outcome": "responded", ... }
   ],
   "has_more": false
 }
@@ -160,11 +160,14 @@ GET /internal/events?after=6&limit=100
 
 | Param | |
 |-------|--|
-| `after` | Optional. Last `seq` cursor read (positive decimal integer, no leading zero); omitted starts from the beginning. Malformed → **422** |
+| `after` | Optional. Last opaque export cursor returned in an item's `"seq"` field (`<timeline_id>:<xid8>:<seq>`, combining the Postgres timeline ID, commit `xid8`, and finalization sequence); omitted starts from the beginning. Malformed → **422** |
 | `limit` | Optional. Default **100**, max **1000** (over-max clamped). Below 1 or non-integer → **422** |
 
-- Only finalized events (`responded`, `rejected`, `no_response`) are exported, ordered by finalization `seq`.
-- Each item carries all fields of the [event](#event) plus `"seq"` (decimal string). A **200** always has at least one event; use the last item's `seq` as the next `after`.
-- When nothing newer has finalized past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
-- An `after` past the sequence head (e.g., database reset/recreate) answers **409** `CURSOR_AHEAD` (`details: null`). Partition pruning does not reset the sequence head.
+- Only finalized events (`responded`, `rejected`, `no_response`) are exported, ordered by `(finalized_xid, finalized_seq)` so concurrent transactions can never be skipped.
+- Each item carries all fields of the [event](#event) plus `"seq"` (`"<timeline_id>:<xid8>:<seq>"`). Treat `"seq"` as an opaque string; a **200** always has at least one event, and the last item's `"seq"` is the next `after`.
+- When nothing newer has committed past `after`, the server waits up to 25 seconds for a new event and answers **204 No Content** if none arrives; poll again with the same `after`.
+- **Cursor conflicts (`409 CURSOR_AHEAD`):**
+  - `details: { "reason": "ahead" }` — `after` is past the current visible log head (for example, a restored snapshot behind the reader).
+  - `details: { "reason": "pruned", "pruned_through"?: "<RFC3339>" }` — `after` points to history already removed by `operator-audit prune --before YYYY-MM` (or `--older-than <N>m`; see [`internals/audit-storage.md`](../../internals/audit-storage.md#pruning)).
+  - `details: { "reason": "timeline_mismatch", "timeline": "<current_timeline_id>" }` — `after`'s `<timeline_id>` differs from the current Postgres timeline (PITR recovery or recreated database).
 - Unknown or repeated query params → **422**. Postgres unavailable → **503**.

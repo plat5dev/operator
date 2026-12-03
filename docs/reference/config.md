@@ -1,23 +1,18 @@
 # Config
 
-This gateway's portable config file: `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). Deployment-specific URLs and secrets (`CONTROL_PLANE_URL`, `AUTHORIZER_URL`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE`) live in environment variables ([`env.md`](env.md)). A missing or invalid file refuses boot.
+This gateway's portable config file: `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). Keep `operator.yml` portable across environments — deployment-specific service URLs and secrets (`IDENTITY_URL`, `IDENTITY_INTERNAL_URL`, `PLAT5_AUDIT_URL`, `PLAT5_AUDIT_INTERNAL_URL`, `OPERATOR_AUDIT_URL`, `AUDIT_URL`, `CONTROL_PLANE_URL`, `AUTHORIZER_URL`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE`, `OPERATOR_UPSTREAM_SIGNING_KEY`) live in environment variables ([`env.md`](env.md)). A missing or invalid file refuses boot.
 
 ## Format
 
+In a standard portable deployment, `services` stays empty (`services: {}`) because core Plat5/operator services (`identity`, `audit`, `operator-audit`) are synthesized from environment variables and customer app services are discovered from `CONTROL_PLANE_URL`:
+
 ```yaml
-# Service registry. Core services self-describe via GET /internal/routes on internal_url;
-# customer app services and routes are discovered from Plat5 control-plane (GET /internal/services).
-services:
-  identity:
-    url: http://identity:3000
-    internal_url: http://identity:3001
-  audit:
-    url: http://audit:3002
-    internal_url: http://audit:3003
-  operator-audit:
-    url: http://operator-audit:5005
-    internal_url: http://operator-audit:8005
-  # Optional override or internal-only service:
+# Portable operator.yml — no deployment URLs or secrets.
+# Core services are wired from env (IDENTITY_URL / IDENTITY_INTERNAL_URL,
+# PLAT5_AUDIT_URL / PLAT5_AUDIT_INTERNAL_URL, OPERATOR_AUDIT_URL / AUDIT_URL);
+# customer app services and routes come from CONTROL_PLANE_URL (GET /internal/services).
+services: {}
+  # Optional per-service route overrides, timeout overrides, or operator-only services:
   # api:
   #   routes:
   #     - path: /projects/{project_id}/force-rebuild
@@ -37,17 +32,17 @@ authorizer:
 policy_claims: [groups, roles, amr]
 ```
 
-Unknown fields refuse boot.
+Unknown fields and multi-document YAML (`---`) refuse boot.
 
 ## Fields
 
 ### `services`
 
-Map of service name (`^[a-z][a-z0-9-]{0,63}$`) to service settings:
+Optional map of service name (`^[a-z][a-z0-9-]{0,63}$`) to service overrides or operator-only services. When core service URL env vars are set (`IDENTITY_URL`, `PLAT5_AUDIT_URL`, `OPERATOR_AUDIT_URL` and their internal URL counterparts), those entries are synthesized or overridden automatically — `services: {}` is valid whenever at least one core service env var or `CONTROL_PLANE_URL` is configured:
 
 | Field | Rule |
 |-------|------|
-| `url` | `http://` or `https://`, host and port, no path/query/credentials. Required unless `CONTROL_PLANE_URL` is configured (in which case `url` is inherited from `GET /internal/services` if present) |
+| `url` | `http://` or `https://`, host and port, no path/query/credentials. Optional for core services wired by env vars or customer services discovered via `CONTROL_PLANE_URL` (`GET /internal/services`) |
 | `internal_url` | Optional `http://` or `https://` base URL whose `GET /internal/routes` returns the service's route self-description manifest |
 | `timeout` | Optional positive duration overriding `UPSTREAM_TIMEOUT` for this service |
 | `allow_unlisted_routes` | Boolean, default **`false`**. When `false`, any path not declared in `routes`, `GET /internal/routes`, or `GET /internal/services` returns **404** (default-closed). Set `true` only to opt into unscoped passthrough |

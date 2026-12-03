@@ -1,10 +1,14 @@
 package routes
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	plat5cfg "github.com/plat5dev/plat5/pkg/config"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -107,8 +111,10 @@ func TestParseErrors(t *testing.T) {
 		"bad policy claim space":   "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\npolicy_claims: ['bad claim']\n",
 		"node not a param":         "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/{id}\n        node: other\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
 		"dotted param":             "services:\n  x:\n    url: http://x\n    routes:\n      - path: /projects/{project.id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
-		"overlapping routes":       "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/new\n        methods: [GET]\n      - path: /a/{id}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
-		"options method":           "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a\n        methods: [OPTIONS]\nauthorizer: { mode: disabled }\n",
+		"ambiguous same-mask overlap": "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/{id}\n        methods: [GET]\n      - path: /a/{other}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
+		"ambiguous crossed overlap":   "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a/{x}/b\n        methods: [GET]\n      - path: /a/foo/{y}\n        methods: [GET]\nauthorizer: { mode: disabled }\n",
+		"multi-document yaml":         "services:\n  x: { url: http://x }\nauthorizer: { mode: disabled }\n---\nservices:\n  y: { url: http://y }\n",
+		"options method":              "services:\n  x:\n    url: http://x\n    routes:\n      - path: /a\n        methods: [OPTIONS]\nauthorizer: { mode: disabled }\n",
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -119,21 +125,86 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
+func TestRouteLiteralBeforeParamSpecificity(t *testing.T) {
+	// Param route declared BEFORE literal route must still match literal first
+	// across operator.yml, /internal/routes manifests, and /internal/services feeds.
+	raw := `
+services:
+  identity:
+    url: http://identity:3000
+    routes:
+      - path: /nodes/{node_id}/members/{member_id}
+        node: node_id
+        methods: [GET]
+      - path: /nodes/{node_id}/members/lookup
+        node: node_id
+        methods: [GET]
+authorizer:
+  mode: disabled
+`
+	cfg, err := Parse([]byte(raw), Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(cfg)
+	m, err := reg.Resolve("GET", "/services/identity/nodes/"+nodeID+"/members/lookup")
+	if err != nil || m == nil || m.Route != "/nodes/{node_id}/members/lookup" {
+		t.Fatalf("literal must win over param: %+v %v", m, err)
+	}
+	m, err = reg.Resolve("GET", "/services/identity/nodes/"+nodeID+"/members/"+memberID)
+	if err != nil || m == nil || m.Route != "/nodes/{node_id}/members/{member_id}" || m.Params["member_id"] != memberID {
+		t.Fatalf("param route failed: %+v %v", m, err)
+	}
+
+	// Same in ParseRouteManifest:
+	_, mRoutes, err := ParseRouteManifest([]byte(`{
+		"service": "identity",
+		"routes": [
+			{"path": "/nodes/{node_id}/members/{member_id}", "methods": ["GET"], "node_param": "node_id"},
+			{"path": "/nodes/{node_id}/members/lookup", "methods": ["GET"], "node_param": "node_id"}
+		]
+	}`))
+	if err != nil || len(mRoutes) != 2 || mRoutes[0].Path != "/nodes/{node_id}/members/lookup" {
+		t.Fatalf("manifest specificity sort: %+v %v", mRoutes, err)
+	}
+	// Ambiguous manifest overlap rejected:
+	if _, _, err := ParseRouteManifest([]byte(`{
+		"service": "identity",
+		"routes": [
+			{"path": "/nodes/{a}/foo", "methods": ["GET"]},
+			{"path": "/nodes/{b}/foo", "methods": ["GET"]}
+		]
+	}`)); err == nil {
+		t.Fatal("expected ambiguous manifest overlap to fail")
+	}
+}
+
 func TestShippedFiles(t *testing.T) {
 	shippedRaw, err := os.ReadFile("../../operator.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Shipped operator.yml defaults to mode: authzen and requires AUTHORIZER_URL (or AUTHORIZER_MODE=disabled).
+	// Shipped portable operator.yml has no hardcoded service URLs (D-2) and defaults to mode: authzen.
 	if _, err := Parse(shippedRaw, Overrides{}); err == nil {
 		t.Fatal("shipped operator.yml must fail closed without AUTHORIZER_URL")
 	}
-	cfg, err := Parse(shippedRaw, Overrides{AuthorizerURL: "http://topaz:8383"})
+	if _, err := Parse(shippedRaw, Overrides{AuthorizerURL: "http://topaz:8383"}); err == nil {
+		t.Fatal("portable operator.yml with no service URLs or CONTROL_PLANE_URL must require env wiring")
+	}
+	cfg, err := Parse(shippedRaw, Overrides{
+		AuthorizerURL:         "http://topaz:8383",
+		IdentityURL:           "http://identity:3000",
+		IdentityInternalURL:   "http://identity:3001",
+		Plat5AuditURL:         "http://audit:3002",
+		Plat5AuditInternalURL: "http://audit:3003",
+		OperatorAuditURL:      "http://operator-audit:5005",
+		AuditInternalURL:      "http://operator-audit:8005",
+	})
 	if err != nil {
-		t.Fatalf("shipped operator.yml with url: %v", err)
+		t.Fatalf("shipped operator.yml with env wiring: %v", err)
 	}
 	if manifests := cfg.ManifestURLs(); manifests["identity"] == "" || manifests["audit"] == "" || manifests["operator-audit"] == "" {
-		t.Fatalf("shipped operator.yml missing internal_url manifests: %+v", manifests)
+		t.Fatalf("env-wired shipped operator.yml missing internal_url manifests: %+v", manifests)
 	}
 
 	devRaw, err := os.ReadFile("../../compose/operator.yml")
@@ -198,13 +269,13 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 		t.Fatalf("unknown service: %+v %v", m, err)
 	}
 
-	// Feed a control-plane GET /internal/services snapshot.
+	// Feed a control-plane GET /internal/services snapshot with canonical connect/read timeouts.
 	feed := `{
 		"revision": 7,
 		"services": {
 			"api": {
 				"url": "http://api:3000",
-				"timeouts": { "response": "12s" },
+				"timeouts": { "connect": "3s", "read": "12s" },
 				"builtin": false,
 				"routes": [
 					{
@@ -235,6 +306,7 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 
 	m, err = reg.Resolve("POST", "/services/api/projects/"+nodeID+"/tasks/t_1")
 	if err != nil || m == nil || m.Unlisted || m.Service != "api" || m.Target.String() != "http://api:3000" ||
+		m.ConnectTimeout != 3*time.Second || m.Timeout != 12*time.Second ||
 		m.Route != "/projects/{project_id}/tasks/{task_id}" || m.NodeID != nodeID ||
 		m.Params["task_id"] != "t_1" || len(m.Permissions) != 1 || m.Permissions[0] != "task:write" {
 		t.Fatalf("api resolve: %+v %v", m, err)
@@ -248,12 +320,107 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 	if err != nil || m == nil || !m.Unlisted {
 		t.Fatalf("expected default-closed on discovered service unlisted route, got %+v %v", m, err)
 	}
+
+	// SetConfig prunes manifests for services removed from operator.yml.
+	cfg2, err := Parse([]byte(`
+services:
+  billing:
+    url: https://billing.internal
+authorizer:
+  mode: disabled
+`), Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.SetConfig(cfg2)
+	if len(reg.manifests) != 0 {
+		t.Fatalf("removed services still cached in manifests: %+v", reg.manifests)
+	}
+}
+
+func TestParseRealPlat5ServicesFeedContract(t *testing.T) {
+	// Generate a live GET /internal/services feed using plat5/pkg/config.ServedOf
+	// so any contract drift between control-plane and operator fails PR CI immediately (Q-3).
+	rawPlat5 := `
+kinds:
+  organization:
+    path: /orgs/{organization}
+    list_permission: organization:read
+  project:
+    parent: organization
+    path: /projects/{project}
+    list_permission: project:read
+roles:
+  admin:
+    bindable_at: [organization, project]
+    permissions: ["*"]
+creator_role: admin
+services:
+  billing:
+    url: http://billing:4000
+    timeouts:
+      connect: 4s
+      read: 22s
+    scopes:
+      project:
+        upstream_prefix: /projects/{project.id}
+        routes:
+          - path: /invoices/{invoice_id}
+            methods:
+              GET:
+                permissions: billing:read
+          - path: /invoices/summary
+            methods:
+              GET:
+                permissions: billing:read
+`
+	var doc any
+	if err := yaml.Unmarshal([]byte(rawPlat5), &doc); err != nil {
+		t.Fatal(err)
+	}
+	checked, fieldErrs, err := plat5cfg.ParseAndCheck(doc)
+	if err != nil || len(fieldErrs) > 0 {
+		t.Fatalf("plat5cfg.ParseAndCheck: err=%v fieldErrs=%v", err, fieldErrs)
+	}
+	served, err := plat5cfg.ServedOf(checked)
+	if err != nil {
+		t.Fatalf("plat5cfg.ServedOf: %v", err)
+	}
+	body, err := json.Marshal(plat5cfg.FeedBody(11, served.Services))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := ParseServicesFeed(body)
+	if err != nil {
+		t.Fatalf("ParseServicesFeed(real plat5 feed): %v\nfeed=%s", err, string(body))
+	}
+	if snap.Revision != 11 {
+		t.Fatalf("revision = %d, want 11", snap.Revision)
+	}
+	billing := snap.Services["billing"]
+	if billing == nil || billing.ConnectTimeout != 4*time.Second || billing.Timeout != 22*time.Second {
+		t.Fatalf("billing service timeouts not parsed: %+v", billing)
+	}
+	if len(billing.Routes) != 2 || billing.Routes[0].Path != "/projects/{project_id}/invoices/summary" ||
+		len(billing.Routes[0].Permissions) != 1 || billing.Routes[0].Permissions[0] != "billing:read" {
+		t.Fatalf("literal route and permissions mismatch: %+v", billing.Routes)
+	}
+
+	// Snapshot requiring an unknown enforcement feature must be deterministically refused (B-1).
+	futureFeed := `{"revision":12,"required_features":["future_policy_v9"],"services":{}}`
+	if _, err := ParseServicesFeed([]byte(futureFeed)); err == nil || !strings.Contains(err.Error(), "future_policy_v9") {
+		t.Fatalf("expected unsupported required_features refusal, got %v", err)
+	}
 }
 
 func TestSegments(t *testing.T) {
 	bad := []string{
 		"", "organizations", "//", "/a//b", "/a/", "/a/./b", "/a/../b",
 		"/a/%2e%2e/b", "/a/%2E", "/a%2Fb", "/a%2fb", "/a%5Cb", `/a\b`, "/a/%zz",
+		"/a/%00/b", "/a/%0a/b", "/a/%1f/b", "/a/%7f/b",
+		"/a/%3f/b", "/a/%23/b", "/a/%3b/b", "/a/%252f/b",
+		"/a/b?c", "/a/b#c", "/a/b;c", "/a/\x01/b",
 	}
 	for _, p := range bad {
 		if _, err := Segments(p); err == nil {
@@ -266,5 +433,48 @@ func TestSegments(t *testing.T) {
 	}
 	if strings.Join(segs, "|") != "services|identity|members|m 1|nodes" {
 		t.Fatalf("segs = %v", segs)
+	}
+}
+
+func TestParseServicesFeedMergesMultiKindSharedUpstreamRoutes(t *testing.T) {
+	raw := []byte(`{
+		"revision": 2,
+		"services": {
+			"audit": {
+				"url": "http://audit:3002",
+				"builtin": true,
+				"routes": [
+					{
+						"method": "GET",
+						"upstream": "/nodes/{organization.id}/audit-events",
+						"scope": "organization",
+						"node_param": "organization.id",
+						"permissions": ["organization:audit:read"]
+					},
+					{
+						"method": "GET",
+						"upstream": "/nodes/{project.id}/audit-events",
+						"scope": "project",
+						"node_param": "project.id",
+						"permissions": ["project:audit:read"]
+					}
+				]
+			}
+		}
+	}`)
+	snap, err := ParseServicesFeed(raw)
+	if err != nil {
+		t.Fatalf("ParseServicesFeed failed on multi-kind shared upstream routes: %v", err)
+	}
+	auditSvc := snap.Services["audit"]
+	if auditSvc == nil || len(auditSvc.Routes) != 1 {
+		t.Fatalf("expected 1 merged route for audit, got %+v", auditSvc)
+	}
+	r := auditSvc.Routes[0]
+	if r.Path != "/nodes/{node_id}/audit-events" || r.Node != "node_id" {
+		t.Fatalf("got merged route path=%q node=%q, want /nodes/{node_id}/audit-events node_id", r.Path, r.Node)
+	}
+	if len(r.Permissions) != 2 || r.Permissions[0] != "organization:audit:read" || r.Permissions[1] != "project:audit:read" {
+		t.Fatalf("got merged permissions=%v", r.Permissions)
 	}
 }

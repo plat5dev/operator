@@ -67,7 +67,7 @@ What an audit event records as `ip`, and what AuthZEN receives in `context.clien
 
 The TCP peer, unless the peer is in `TRUSTED_PROXIES` (comma-separated addresses and CIDRs). Then `X-Forwarded-For` is walked from the right, past trusted proxies, and the first address that isn't one is the client. Nothing left of an untrusted hop is read.
 
-`TRUSTED_PROXIES` empty (the default): `X-Forwarded-For` is ignored.
+`TRUSTED_PROXIES` also governs proxy-trust headers: inbound W3C `traceparent` extraction and `X-Forwarded-Proto: https` HSTS detection happen **only** when the direct TCP peer is in `TRUSTED_PROXIES`; untrusted peers have `X-Forwarded-*`, `Forwarded`, `Traceparent`, `Tracestate`, and `Baggage` stripped. `TRUSTED_PROXIES` empty (the default): `X-Forwarded-For` and client `traceparent` are ignored.
 
 ## CORS
 
@@ -93,7 +93,7 @@ Boot refuses a missing or invalid `CONFIG_FILE`, missing operator IdP config, in
 
 ## Errors
 
-All use the Plat5 envelope (Plat5 `docs/reference/errors.md`).
+All use the Plat5 envelope (Plat5 `docs/reference/standards.md`).
 
 | Case | HTTP / code |
 |------|-------------|

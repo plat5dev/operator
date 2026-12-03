@@ -1,38 +1,29 @@
 # Operator docs
 
-`docs/` is law. Concepts hold the rules, reference holds the shapes. When two disagree, the concept doc wins, and [`concepts/model.md`](concepts/model.md) wins over the rest. Plat5's docs are law for Plat5's side of every contract here: its service APIs, headers and error envelope.
-
-## Start here, by what you're doing
-
-| You're | Read |
-|--------|------|
-| Learning the operator plane | [model](concepts/model.md), then [requests](concepts/requests.md) |
-| Running it | [config](reference/config.md), [env](reference/env.md), [`compose/`](../compose/README.md) |
-| Building a console or an operator tool | [requests](concepts/requests.md), [gateway](reference/gateway.md#route-checks), [operator-audit API](reference/api/operator-audit.md) |
-| Writing a service operators call | Plat5's write-a-service guide, then [headers](reference/headers.md) |
+`docs/` is law. Concepts hold the rules, reference holds the shapes; [`concepts/model.md`](concepts/model.md) wins on conflict. Plat5's docs govern Plat5's side of shared contracts (service APIs, headers, and [`standards.md`](https://github.com/plat5dev/plat5/blob/master/docs/reference/standards.md)).
 
 ## Concepts
 
 | Doc | What it decides |
 |-----|-----------------|
-| [model](concepts/model.md) | Operators, services, the chain, acting as a member, authorization; the principles |
-| [requests](concepts/requests.md) | The credential, how a request is decided, service routing, node resolution, acting as a member, authorization, forwarding |
-| [audit](concepts/audit.md) | What the operator log records, delivery, what a service adds |
-| [boundaries](concepts/boundaries.md) | What this plane is for and won't do |
+| [model](concepts/model.md) | Operators, services, node chains, acting as a member, principles, and plane boundaries |
+| [requests](concepts/requests.md) | Request lifecycle, default-closed service routing, node resolution, AuthZEN, and forwarding |
+| [audit](concepts/audit.md) | Operator audit events, intent/outcome delivery, service headers, export, and pruning |
 
 ## Reference
 
 | Doc | |
 |-----|--|
-| [config](reference/config.md) | `operator.yml`: services, control-plane discovery, AuthZEN authorizer, policy claims, built-in templates |
-| [headers](reference/headers.md) | Every header set, stripped or read |
-| [gateway](reference/gateway.md) | Identity calls and cache, AuthZEN, route checks, trusted proxies, CORS, security headers, errors, request log, metrics |
-| [idp](reference/idp.md) | The operator JWT |
-| [env](reference/env.md) | Both binaries' environment |
-| [api/operator-audit](reference/api/operator-audit.md) | Operator audit events, the read API, the gateway's writes |
+| [config](reference/config.md) | Portable `operator.yml`: route discovery, `authorizer`, `policy_claims`, reload |
+| [headers](reference/headers.md) | Headers read, set, stripped, and `X-Plat5-Signature` v2 (`plane=operator`) |
+| [gateway](reference/gateway.md) | Identity cache, AuthZEN, `/access/routes`, `TRUSTED_PROXIES`, CORS, errors, metrics |
+| [idp](reference/idp.md) | Operator JWT validation (`IDP_CONFIG_FILE` and `AUTH_*`) |
+| [env](reference/env.md) | Gateway, `operator-audit`, and test environment variables |
+| [api/operator-audit](reference/api/operator-audit.md) | Operator audit event schema, read API, internal writes, and cursor export feed |
 
-## Internals
+## Internals & runbook
 
 | Doc | |
 |-----|--|
-| [audit storage](internals/audit-storage.md) | Tables, roles, runtime |
+| [audit storage](internals/audit-storage.md) | Partitioned schema, owner/writer roles, retention pruning |
+| [`compose/`](../compose/README.md) | Standalone dev and prod Compose runbook |

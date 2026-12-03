@@ -68,11 +68,13 @@ func TestConfigMultiIssuerFile(t *testing.T) {
 	path := filepath.Join(dir, "idp.yml")
 	if err := os.WriteFile(path, []byte(`
 issuers:
-  - issuer: https://a.example.com
+  - name: idp-a
+    issuer: https://a.example.com
     audiences: [op-a]
     policy_claims:
       groups: https://a.example.com/groups
-  - issuer: https://b.example.com
+  - name: idp-b
+    issuer: https://b.example.com
     audiences: [op-b]
 `), 0o600); err != nil {
 		t.Fatal(err)
@@ -149,20 +151,23 @@ func TestConfigErrors(t *testing.T) {
 		"origin path":                     {"CORS_ALLOWED_ORIGINS": "https://a.test/app"},
 		"bad trusted proxies":             {"TRUSTED_PROXIES": "not-an-ip"},
 		"bad port":                        {"INTERNAL_PORT": "http"},
+		"same ports":                      {"PORT": "5004", "INTERNAL_PORT": "5004"},
 		"port zero":                       {"PORT": "0"},
 		"port too high":                   {"PORT": "65536"},
 		"internal port negative":          {"INTERNAL_PORT": "-1"},
 		"bad timeout":                     {"UPSTREAM_TIMEOUT": "0s"},
 		"bad authz timeout":               {"AUTHORIZER_TIMEOUT": "0s"},
 		"bad identity url":                {"IDENTITY_URL": "identity:3000"},
+		"bad operator audit url":          {"OPERATOR_AUDIT_URL": "operator-audit:5005"},
 		"no audit url":                    {"AUDIT_URL": ""},
 		"bad audit url":                   {"AUDIT_URL": "operator-audit:8005"},
 		"bad audit mode":                  {"AUDIT_MODE": "async"},
-		"orphan kid":                      {"UPSTREAM_SIGNING_KEY_ID": "k-1"},
-		"bad signing key":                 {"UPSTREAM_SIGNING_KEY": "not-valid"},
+		"bad trust email claim":           {"AUTH_OPERATOR_TRUST_EMAIL_CLAIM": "maybe"},
+		"orphan kid":                      {"OPERATOR_UPSTREAM_SIGNING_KEY_ID": "k-1"},
+		"bad signing key":                 {"OPERATOR_UPSTREAM_SIGNING_KEY": "not-valid"},
 		"bad signing kid": {
-			"UPSTREAM_SIGNING_KEY":    base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, ed25519.SeedSize)),
-			"UPSTREAM_SIGNING_KEY_ID": "bad kid",
+			"OPERATOR_UPSTREAM_SIGNING_KEY":    base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, ed25519.SeedSize)),
+			"OPERATOR_UPSTREAM_SIGNING_KEY_ID": "bad kid",
 		},
 	}
 	for name, over := range cases {
@@ -178,9 +183,17 @@ func TestConfigErrors(t *testing.T) {
 	}
 }
 
-func TestConfigSigning(t *testing.T) {
+func TestConfigSigningAndEmailOffAndAllowedTyp(t *testing.T) {
 	m := base()
-	m["UPSTREAM_SIGNING_KEY"] = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, ed25519.SeedSize))
+	m["OPERATOR_UPSTREAM_SIGNING_KEY"] = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, ed25519.SeedSize))
+	m["AUTH_OPERATOR_EMAIL_CLAIM"] = "OFF"
+	m["AUTH_OPERATOR_ALLOWED_TYP"] = "at+jwt, application/at+jwt"
+	// Duplicate normalized typ must be rejected.
+	if _, err := loadConfig(env(m)); err == nil {
+		t.Fatal("expected duplicate allowed_typ error")
+	}
+	m["AUTH_OPERATOR_ALLOWED_TYP"] = "at+jwt"
+	m["AUTH_OPERATOR_TRUST_EMAIL_CLAIM"] = "true"
 	c, err := loadConfig(env(m))
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +201,13 @@ func TestConfigSigning(t *testing.T) {
 	if c.Signer == nil || len(c.Signer.KID()) != 16 {
 		t.Fatalf("unexpected signer: %+v", c.Signer)
 	}
-	m["UPSTREAM_SIGNING_KEY_ID"] = "op-2026"
+	if c.Issuers[0].EffectiveEmailClaim() != "" {
+		t.Fatalf("email claim = %q, want empty for off sentinel", c.Issuers[0].EffectiveEmailClaim())
+	}
+	if !c.Issuers[0].TrustEmailClaim || len(c.Issuers[0].AllowedTyp) != 1 || c.Issuers[0].AllowedTyp[0] != "at+jwt" {
+		t.Fatalf("issuer = %+v", c.Issuers[0])
+	}
+	m["OPERATOR_UPSTREAM_SIGNING_KEY_ID"] = "op-2026"
 	c, err = loadConfig(env(m))
 	if err != nil {
 		t.Fatal(err)

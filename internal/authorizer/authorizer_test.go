@@ -124,4 +124,42 @@ func TestEvaluateBatch(t *testing.T) {
 	if err != nil || len(res) != 2 || !res[0].Allowed || res[1].Allowed || res[1].Reason != "read-only" {
 		t.Fatalf("batch = %+v, %v", res, err)
 	}
+
+	// Large batches (> maxBatchChunk) are chunked transparently while preserving order.
+	var rpcCalls int
+	chunkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcCalls++
+		var req struct {
+			Evaluations []BatchItem `json:"evaluations"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Evaluations) > maxBatchChunk {
+			t.Errorf("chunk size %d > %d", len(req.Evaluations), maxBatchChunk)
+		}
+		out := make([]map[string]any, len(req.Evaluations))
+		for i, item := range req.Evaluations {
+			out[i] = map[string]any{"decision": item.Action.Name == "get"}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"evaluations": out})
+	}))
+	defer chunkSrv.Close()
+
+	large := make([]BatchItem, 120)
+	for i := range large {
+		verb := "post"
+		if i%2 == 0 {
+			verb = "get"
+		}
+		large[i] = BatchItem{Action: Action{Name: verb}, Resource: Resource{Type: "service", ID: "identity"}}
+	}
+	c2 := New(Config{URL: chunkSrv.URL})
+	got, err := c2.EvaluateBatch(context.Background(), Subject{Type: "operator", ID: "op_1"}, nil, large)
+	if err != nil || len(got) != 120 || rpcCalls != 3 {
+		t.Fatalf("chunked batch: len=%d calls=%d err=%v", len(got), rpcCalls, err)
+	}
+	for i, r := range got {
+		if r.Allowed != (i%2 == 0) {
+			t.Fatalf("index %d: allowed=%v, want %v", i, r.Allowed, i%2 == 0)
+		}
+	}
 }

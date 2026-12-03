@@ -7,87 +7,88 @@ import (
 	"time"
 )
 
+func cur(tl string, xid uint64, seq int64) Cursor {
+	return Cursor{Timeline: tl, Xid: xid, Seq: seq}
+}
+
 func TestHeadSyncIgnoresStaleReadAfterConcurrentAdvance(t *testing.T) {
 	h := NewHead()
-	h.Advance(5)
+	h.Advance(cur("tl1", 10, 5))
 
-	// Reader captures epoch before ExportHead reads stale seq 5.
+	// Reader captures epoch before ExportStatus reads stale (10, 5).
 	epoch := h.Epoch()
 
-	// Concurrently, a local write advances head to 6 before Sync runs.
-	h.Advance(6)
+	// Concurrently, a local write advances head to (11, 6) before Sync runs.
+	h.Advance(cur("tl1", 11, 6))
 
-	// Waiter caught up at 6 should NOT wake when stale Sync(5, epoch) runs.
+	// Waiter caught up at (11, 6) should NOT wake when stale Sync((10, 5), epoch) runs.
 	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 	woke := make(chan bool, 1)
 	go func() {
-		woke <- h.WaitPast(waitCtx, 6)
+		woke <- h.WaitPast(waitCtx, cur("tl1", 11, 6))
 	}()
-	// Give goroutine time to enter select.
 	time.Sleep(10 * time.Millisecond)
 
-	h.Sync(5, epoch)
+	h.Sync(cur("tl1", 10, 5), epoch)
 
 	h.mu.Lock()
-	gotSeq, gotGen := h.seq, h.gen
+	gotCur, gotGen := h.cur, h.gen
 	h.mu.Unlock()
-	if gotSeq != 6 || gotGen != 0 {
-		t.Fatalf("after stale Sync: seq=%d gen=%d, want seq=6 gen=0", gotSeq, gotGen)
+	if gotCur != cur("tl1", 11, 6) || gotGen != 0 {
+		t.Fatalf("after stale Sync: cur=%v gen=%d, want (tl1:11:6) gen=0", gotCur, gotGen)
 	}
 	if <-woke {
 		t.Fatal("stale Sync after concurrent Advance spuriously woke waiter")
 	}
 }
 
-func TestHeadSyncRealDBResetRewindsAndWakesWaiters(t *testing.T) {
+func TestHeadSyncRealDBResetAndTimelineForkWakeWaiters(t *testing.T) {
 	h := NewHead()
-	h.Advance(5)
+	h.Advance(cur("tl1", 10, 5))
 
-	// Waiter caught up at 5 waits for new events or a DB reset.
 	waitCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	woke := make(chan bool, 1)
 	go func() {
-		woke <- h.WaitPast(waitCtx, 5)
+		woke <- h.WaitPast(waitCtx, cur("tl1", 10, 5))
 	}()
 	time.Sleep(10 * time.Millisecond)
 
-	// Fresh read after DB reset: no Advance happened between Epoch() and Sync().
+	// PITR timeline fork: new timeline even with higher xid/seq bumps gen and wakes waiters.
 	epoch := h.Epoch()
-	h.Sync(0, epoch)
+	h.Sync(cur("tl2", 12, 7), epoch)
 
 	h.mu.Lock()
-	gotSeq, gotGen := h.seq, h.gen
+	gotCur, gotGen := h.cur, h.gen
 	h.mu.Unlock()
-	if gotSeq != 0 || gotGen != 1 {
-		t.Fatalf("after DB reset Sync: seq=%d gen=%d, want seq=0 gen=1", gotSeq, gotGen)
+	if gotCur != cur("tl2", 12, 7) || gotGen != 1 {
+		t.Fatalf("after timeline fork Sync: cur=%v gen=%d, want tl2:12:7 gen=1", gotCur, gotGen)
 	}
 	if !<-woke {
-		t.Fatal("real DB reset Sync did not wake waiter")
+		t.Fatal("timeline fork Sync did not wake waiter")
 	}
 }
 
 func TestHeadSyncMovesForwardEvenAfterAdvance(t *testing.T) {
 	h := NewHead()
-	h.Advance(5)
+	h.Advance(cur("tl1", 10, 5))
 
 	epoch := h.Epoch()
-	h.Advance(6)
-	// Another replica advanced even further to 9.
-	h.Sync(9, epoch)
+	h.Advance(cur("tl1", 11, 6))
+	h.Sync(cur("tl1", 15, 9), epoch)
 
 	h.mu.Lock()
-	gotSeq, gotGen := h.seq, h.gen
+	gotCur, gotGen := h.cur, h.gen
 	h.mu.Unlock()
-	if gotSeq != 9 || gotGen != 0 {
-		t.Fatalf("forward Sync: seq=%d gen=%d, want seq=9 gen=0", gotSeq, gotGen)
+	if gotCur != cur("tl1", 15, 9) || gotGen != 0 {
+		t.Fatalf("forward Sync: cur=%v gen=%d, want tl1:15:9 gen=0", gotCur, gotGen)
 	}
 }
 
 func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 	h := NewHead()
-	h.Advance(5)
+	h.Advance(cur("tl1", 10, 5))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -99,25 +100,22 @@ func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 		allowP2  = make(chan struct{})
 		poll2Hit = make(chan struct{})
 	)
-	read := func(ctx context.Context) (int64, error) {
+	read := func(ctx context.Context) (Cursor, error) {
 		mu.Lock()
 		pollNum++
 		n := pollNum
 		mu.Unlock()
 		switch n {
 		case 1:
-			// Simulate concurrent Advance during first poll read.
-			h.Advance(6)
+			h.Advance(cur("tl1", 11, 6))
 			close(poll1Hit)
-			return 5, nil
+			return cur("tl1", 10, 5), nil
 		case 2:
-			// Wait until test has verified poll 1 did not rewind/bump gen and waiter is ready.
 			<-allowP2
 			close(poll2Hit)
-			// Simulate real DB reset on second poll (no Advance during read).
-			return 0, nil
+			return cur("tl1", 0, 0), nil
 		default:
-			return 0, nil
+			return cur("tl1", 0, 0), nil
 		}
 	}
 
@@ -127,9 +125,7 @@ func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 		h.Follow(ctx, read, 5*time.Millisecond, nil)
 	}()
 
-	// Wait until poll 1 has run and poll 2 is blocked inside read (so poll 1's Sync has completed).
 	<-poll1Hit
-	// Wait until poll 2 enters read (which guarantees poll 1's h.Sync(5, epoch) has finished).
 	for {
 		mu.Lock()
 		n := pollNum
@@ -141,18 +137,17 @@ func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 	}
 
 	h.mu.Lock()
-	seq1, gen1 := h.seq, h.gen
+	cur1, gen1 := h.cur, h.gen
 	h.mu.Unlock()
-	if seq1 != 6 || gen1 != 0 {
-		t.Fatalf("after concurrent Follow poll 1: seq=%d gen=%d, want seq=6 gen=0", seq1, gen1)
+	if cur1 != cur("tl1", 11, 6) || gen1 != 0 {
+		t.Fatalf("after concurrent Follow poll 1: cur=%v gen=%d, want tl1:11:6 gen=0", cur1, gen1)
 	}
 
-	// Start waiter before allowing poll 2 (real DB reset to 0) to complete.
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
 	defer waitCancel()
 	woke := make(chan bool, 1)
 	go func() {
-		woke <- h.WaitPast(waitCtx, 6)
+		woke <- h.WaitPast(waitCtx, cur("tl1", 11, 6))
 	}()
 	time.Sleep(10 * time.Millisecond)
 
@@ -162,10 +157,10 @@ func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 		t.Fatal("Follow real DB reset did not wake waiter")
 	}
 	h.mu.Lock()
-	seq2, gen2 := h.seq, h.gen
+	cur2, gen2 := h.cur, h.gen
 	h.mu.Unlock()
-	if seq2 != 0 || gen2 != 1 {
-		t.Fatalf("after Follow DB reset: seq=%d gen=%d, want seq=0 gen=1", seq2, gen2)
+	if cur2 != cur("tl1", 0, 0) || gen2 != 1 {
+		t.Fatalf("after Follow DB reset: cur=%v gen=%d, want tl1:0:0 gen=1", cur2, gen2)
 	}
 
 	cancel()

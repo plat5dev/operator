@@ -1,10 +1,14 @@
 // Command operator is the headless operator gateway. Contract: docs/.
+//
+//	operator              run the operator gateway
+//	operator healthcheck  probe http://127.0.0.1:$INTERNAL_PORT/health/live
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -27,7 +31,29 @@ import (
 	"github.com/plat5dev/operator/internal/telemetry"
 )
 
+const initialManifestSyncTimeout = 2 * time.Second
+
 func main() {
+	if len(os.Args) > 1 {
+		if os.Args[1] == "healthcheck" {
+			if len(os.Args) > 2 {
+				fmt.Fprintf(os.Stderr, "operator healthcheck: unexpected arguments: %v\n", os.Args[2:])
+				os.Exit(1)
+			}
+			port, err := loadHealthcheckPort(os.Getenv)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "operator healthcheck: %v\n", err)
+				os.Exit(1)
+			}
+			if err := httpx.Healthcheck(port); err != nil {
+				fmt.Fprintf(os.Stderr, "operator healthcheck: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+		fmt.Fprintf(os.Stderr, "usage: operator [healthcheck]\n")
+		os.Exit(1)
+	}
 	fallbackLog := telemetry.NewLogger(os.Stdout)
 	if err := run(); err != nil {
 		fallbackLog.Error("exit", "err", err)
@@ -82,8 +108,13 @@ func run() error {
 	}
 	identityURL := resolveIdentityURL(fileCfg)
 
-	verifier := auth.NewMulti(cfg.Issuers, fileCfg.PolicyClaims, nil, log)
-	go verifier.Run(ctx)
+	var bgWG sync.WaitGroup
+	verifier := auth.NewMultiWithMetrics(cfg.Issuers, fileCfg.PolicyClaims, nil, reg, log)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		verifier.Run(ctx)
+	}()
 
 	registry := routes.NewRegistry(fileCfg)
 
@@ -106,21 +137,26 @@ func run() error {
 			pollerDone = nil
 		}
 	}
-	startPoller := func(cpURL string) {
+	startPoller := func(cpURL string, onSnap func()) {
 		stopPoller()
 		pollerURL = cpURL
-		registry.SetControlPlane(nil)
 		if cpURL == "" {
+			registry.SetControlPlane(nil)
 			return
 		}
+		// Keep any prior control-plane snapshot active until the new poller delivers
+		// its first snapshot so reloads never cause transient 404s.
 		gen := pollerGen.Add(1)
 		pCtx, pCancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		pollerCancel = pCancel
 		pollerDone = done
-		poller := routes.NewControlPlanePoller(cpURL, nil, log, func(snap *routes.ControlPlaneSnapshot) {
+		poller := routes.NewControlPlanePollerWithMetrics(cpURL, nil, reg, log, func(snap *routes.ControlPlaneSnapshot) {
 			if pollerGen.Load() == gen {
 				registry.SetControlPlane(snap)
+				if onSnap != nil {
+					onSnap()
+				}
 			}
 		})
 		go func() {
@@ -128,7 +164,6 @@ func run() error {
 			poller.Run(pCtx)
 		}()
 	}
-	startPoller(fileCfg.ControlPlaneURL)
 
 	// Service self-description GET /internal/routes manifest poller (Contract 6).
 	var (
@@ -147,7 +182,7 @@ func run() error {
 			manifestDone = nil
 		}
 	}
-	startManifestPoller := func(targets map[string]string) {
+	startManifestPoller := func(targets map[string]string, initialSync bool) {
 		stopManifestPoller()
 		if len(targets) == 0 {
 			return
@@ -157,24 +192,22 @@ func run() error {
 		done := make(chan struct{})
 		manifestCancel = mCancel
 		manifestDone = done
-		mp := routes.NewManifestPoller(targets, nil, log, func(service string, list []*routes.Route) {
+		mp := routes.NewManifestPollerWithMetrics(targets, nil, reg, log, func(service string, list []*routes.Route) {
 			if manifestGen.Load() == gen {
 				registry.SetServiceManifest(service, list)
 			}
 		})
+		if initialSync {
+			// Fast bounded initial manifest sync before opening the public listener (O4-2).
+			syncCtx, syncCancel := context.WithTimeout(ctx, initialManifestSyncTimeout)
+			mp.FetchAllOnce(syncCtx)
+			syncCancel()
+		}
 		go func() {
 			defer close(done)
 			mp.Run(mCtx)
 		}()
 	}
-	startManifestPoller(fileCfg.ManifestURLs())
-
-	defer func() {
-		reloadMu.Lock()
-		stopPoller()
-		stopManifestPoller()
-		reloadMu.Unlock()
-	}()
 
 	gwCfg := gateway.Config{
 		Registry:        registry,
@@ -196,6 +229,12 @@ func run() error {
 		gwCfg.Audit = auditWriter
 	}
 	gw := gateway.New(gwCfg)
+
+	pruneTransports := func() {
+		gw.PruneTransports(registry.ActiveTimeouts())
+	}
+	startPoller(fileCfg.ControlPlaneURL, pruneTransports)
+	startManifestPoller(fileCfg.ManifestURLs(), true)
 
 	currentIdentityURL := identityURL
 	reload := func() (int, error) {
@@ -221,16 +260,19 @@ func run() error {
 		}
 		registry.SetConfig(next)
 		if next.ControlPlaneURL != pollerURL {
-			startPoller(next.ControlPlaneURL)
+			startPoller(next.ControlPlaneURL, pruneTransports)
 		}
-		startManifestPoller(next.ManifestURLs())
+		startManifestPoller(next.ManifestURLs(), false)
+		pruneTransports()
 		return registry.ServiceCount(), nil
 	}
 
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		for {
 			select {
 			case <-ctx.Done():
@@ -246,6 +288,7 @@ func run() error {
 		}
 	}()
 
+	var draining atomic.Bool
 	api := &http.Server{
 		Addr:              net.JoinHostPort("", cfg.Port),
 		Handler:           gw,
@@ -254,8 +297,10 @@ func run() error {
 	}
 	internal := &http.Server{
 		Addr:              net.JoinHostPort("", cfg.InternalPort),
-		Handler:           internalRoutes(verifier, registry, reg, reload, log),
+		Handler:           internalRoutes(verifier, registry, reg, &draining, reload, log),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -271,7 +316,7 @@ func run() error {
 		log.Warn("authorizer: disabled")
 	}
 	if cfg.Signer != nil {
-		log.Info("upstream request signing: on", "kid", cfg.Signer.KID())
+		log.Info("upstream request signing: on", "plane", cfg.Signer.Plane(), "kid", cfg.Signer.KID())
 	}
 	if auditWriter != nil {
 		log.Info("audit: sync", "url", cfg.AuditURL)
@@ -281,53 +326,79 @@ func run() error {
 
 	errc := make(chan error, 2)
 	for _, srv := range []*http.Server{api, internal} {
-		go func() {
-			if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		go func(s *http.Server) {
+			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				errc <- err
 			}
-		}()
+		}(srv)
 	}
 
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
 	}
+
+	// Graceful shutdown: flip readiness to 503, drain both HTTP servers concurrently,
+	// stop background pollers/goroutines, flush queued audit outcomes, then flush OTel.
+	draining.Store(true)
 	stop()
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = api.Shutdown(shutdown)
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	var sdWG sync.WaitGroup
+	sdWG.Add(2)
+	go func() {
+		defer sdWG.Done()
+		_ = api.Shutdown(shutdownCtx)
+	}()
+	go func() {
+		defer sdWG.Done()
+		_ = internal.Shutdown(shutdownCtx)
+	}()
+	sdWG.Wait()
+
+	reloadMu.Lock()
+	stopPoller()
+	stopManifestPoller()
+	reloadMu.Unlock()
+	bgWG.Wait()
+
 	if auditWriter != nil {
-		drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := auditWriter.Close(drain); err != nil {
-			log.Error("audit outcomes lost at shutdown", "err", err)
+		drain, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer drainCancel()
+		if closeErr := auditWriter.Close(drain); closeErr != nil {
+			log.Error("audit outcomes lost at shutdown", "err", closeErr)
 		}
 	}
-	internalShutdown, internalCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer internalCancel()
-	_ = internal.Shutdown(internalShutdown)
 	if telemErr := telem.Shutdown(context.Background()); telemErr != nil {
 		log.Error("telemetry shutdown", "err", telemErr)
 	}
 	return err
 }
 
-func internalRoutes(v *auth.Verifier, registry *routes.Registry, reg *metrics.Registry, reload func() (int, error), log *slog.Logger) http.Handler {
+func internalRoutes(v *auth.Verifier, registry *routes.Registry, reg *metrics.Registry, draining *atomic.Bool, reload func() (int, error), log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", reg)
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteStatus(w, http.StatusOK, "healthy")
 	})
 	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, _ *http.Request) {
-		if !v.Ready() {
-			httpx.WriteStatus(w, http.StatusServiceUnavailable, "unhealthy")
+		isDraining := draining != nil && draining.Load()
+		jwksReady := v.Ready()
+		cpReady := true
+		if registry != nil && registry.Config().ControlPlaneURL != "" {
+			cpReady = registry.ControlPlaneReady()
+		}
+		checks := map[string]any{
+			"jwks_ready":          jwksReady,
+			"control_plane_ready": cpReady,
+			"draining":            isDraining,
+		}
+		if isDraining || !jwksReady || !cpReady {
+			httpx.WriteHealth(w, http.StatusServiceUnavailable, "unhealthy", checks)
 			return
 		}
-		if registry != nil && registry.Config().ControlPlaneURL != "" && !registry.ControlPlaneReady() {
-			httpx.WriteStatus(w, http.StatusServiceUnavailable, "unhealthy")
-			return
-		}
-		httpx.WriteStatus(w, http.StatusOK, "healthy")
+		httpx.WriteHealth(w, http.StatusOK, "healthy", checks)
 	})
 	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
 		reqID := r.Header.Get("X-Request-ID")
@@ -338,12 +409,14 @@ func internalRoutes(v *auth.Verifier, registry *routes.Registry, reg *metrics.Re
 		r = r.WithContext(apierr.WithRequestID(r.Context(), reqID))
 		n, err := reload()
 		if err != nil {
+			// Log full internal error (which may contain filesystem paths) server-side only.
 			log.ErrorContext(r.Context(), "config reload failed; keeping previous config", "request_id", reqID, "err", err)
-			apierr.ValidationMessage(w, r, err.Error())
+			apierr.ValidationMessage(w, r, "Configuration reload failed; keeping previous configuration.")
 			return
 		}
 		log.InfoContext(r.Context(), "config reloaded", "request_id", reqID, "services", n)
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "reloaded", "services": n})
 	})

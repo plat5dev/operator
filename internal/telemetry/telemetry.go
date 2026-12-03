@@ -42,10 +42,32 @@ type Telemetry struct {
 	logger         *slog.Logger
 }
 
-// NewLogger builds a Plat5-format JSON slog.Logger writing to w:
-// timestamp (RFC3339Nano), lowercase level, message, plus trace_id/span_id when ctx carries a valid span.
+// ParseLogLevel parses LOG_LEVEL (debug, info, warn, error; empty defaults to info).
+func ParseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn", "warning":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("LOG_LEVEL is %q: want debug, info, warn, or error", raw)
+	}
+}
+
+// NewLogger builds a Plat5-format JSON slog.Logger writing to w at info level.
 func NewLogger(w io.Writer) *slog.Logger {
+	return NewLoggerWithLevel(w, slog.LevelInfo)
+}
+
+// NewLoggerWithLevel builds a Plat5-format JSON slog.Logger writing to w:
+// timestamp (RFC3339Nano), lowercase level, message, plus trace_id/span_id when ctx carries a valid span.
+func NewLoggerWithLevel(w io.Writer, level slog.Level) *slog.Logger {
 	base := slog.NewJSONHandler(w, &slog.HandlerOptions{
+		Level: level,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			switch a.Key {
 			case slog.TimeKey:
@@ -94,7 +116,11 @@ func (h *traceHandler) WithGroup(name string) slog.Handler {
 // Init configures OpenTelemetry per plat5/docs/reference/telemetry.md.
 // gatherer supplies the Prometheus registry bridged to OTLP when OTLP metrics are enabled.
 func Init(ctx context.Context, defaultServiceName string, gatherer prometheus.Gatherer) (*Telemetry, error) {
-	logger := NewLogger(os.Stdout)
+	level, err := ParseLogLevel(os.Getenv("LOG_LEVEL"))
+	if err != nil {
+		return nil, err
+	}
+	logger := NewLoggerWithLevel(os.Stdout, level)
 
 	propagator := propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -158,6 +184,9 @@ func Init(ctx context.Context, defaultServiceName string, gatherer prometheus.Ga
 		}
 		metricExporter, err := otlpmetrichttp.New(ctx, metricOpts...)
 		if err != nil {
+			if t.sdkProvider != nil {
+				_ = t.sdkProvider.Shutdown(ctx)
+			}
 			return nil, fmt.Errorf("failed to create metric exporter: %w", err)
 		}
 		reader := sdkmetric.NewPeriodicReader(metricExporter,

@@ -4,6 +4,7 @@ package apierr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 )
 
@@ -25,22 +26,27 @@ type envelope struct {
 }
 
 type body struct {
-	Type      string `json:"type"`
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	RequestID string `json:"request_id"`
-	Details   any    `json:"details"`
+	Type      string  `json:"type"`
+	Code      string  `json:"code"`
+	Message   string  `json:"message"`
+	RequestID *string `json:"request_id"`
+	Details   any     `json:"details"`
 }
 
 func write(w http.ResponseWriter, r *http.Request, status int, typ, code, message string, details any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	w.WriteHeader(status)
+	var reqID *string
+	if id := RequestID(r.Context()); id != "" {
+		reqID = &id
+	}
 	_ = json.NewEncoder(w).Encode(envelope{Error: body{
 		Type:      typ,
 		Code:      code,
 		Message:   message,
-		RequestID: RequestID(r.Context()),
+		RequestID: reqID,
 		Details:   details,
 	}})
 }
@@ -55,6 +61,14 @@ func InvalidRequest(w http.ResponseWriter, r *http.Request) {
 	write(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", "Malformed request.", nil)
 }
 
+// InvalidRequestMessage is 400 INVALID_REQUEST with a specific actionable reason.
+func InvalidRequestMessage(w http.ResponseWriter, r *http.Request, message string, details any) {
+	if message == "" {
+		message = "Malformed request."
+	}
+	write(w, r, http.StatusBadRequest, "invalid_request_error", "INVALID_REQUEST", message, details)
+}
+
 // Forbidden is an AuthZEN policy denial. reason is optional PDP context.reason.
 func Forbidden(w http.ResponseWriter, r *http.Request, reason string) {
 	var details any
@@ -64,8 +78,13 @@ func Forbidden(w http.ResponseWriter, r *http.Request, reason string) {
 	write(w, r, http.StatusForbidden, "invalid_request_error", "FORBIDDEN", "Permission denied.", details)
 }
 
-func PayloadTooLarge(w http.ResponseWriter, r *http.Request) {
-	write(w, r, http.StatusRequestEntityTooLarge, "invalid_request_error", "PAYLOAD_TOO_LARGE", "Request body too large.", nil)
+// PayloadTooLarge is 413 PAYLOAD_TOO_LARGE naming the configured byte limit when known.
+func PayloadTooLarge(w http.ResponseWriter, r *http.Request, maxSizeBytes int64) {
+	var details any
+	if maxSizeBytes > 0 {
+		details = map[string]int64{"max_size_bytes": maxSizeBytes}
+	}
+	write(w, r, http.StatusRequestEntityTooLarge, "invalid_request_error", "PAYLOAD_TOO_LARGE", "Request body exceeds maximum allowed size.", details)
 }
 
 func NotFound(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +92,15 @@ func NotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 func CursorAhead(w http.ResponseWriter, r *http.Request) {
-	write(w, r, http.StatusConflict, "invalid_request_error", "CURSOR_AHEAD", "Cursor is ahead of the log.", nil)
+	CursorAheadDetails(w, r, "Cursor is ahead of the audit export log.", map[string]any{"reason": "ahead"})
+}
+
+// CursorAheadDetails is 409 CURSOR_AHEAD with structured reason metadata (ahead, timeline_mismatch, pruned).
+func CursorAheadDetails(w http.ResponseWriter, r *http.Request, message string, details any) {
+	if message == "" {
+		message = "Cursor is not valid for the current audit export log."
+	}
+	write(w, r, http.StatusConflict, "invalid_request_error", "CURSOR_AHEAD", message, details)
 }
 
 // NotFoundResource is a 404 naming what wasn't found, such as a route's node.
@@ -102,15 +129,31 @@ type Field struct {
 	Message string `json:"message"`
 }
 
-const validationMessage = "That doesn't look right."
+const defaultValidationSummary = "Request validation failed."
 
 // Validation is 422 VALIDATION_ERROR naming the fields at fault.
 func Validation(w http.ResponseWriter, r *http.Request, paths ...string) {
 	fields := make([]Field, len(paths))
 	for i, p := range paths {
-		fields[i] = Field{Path: p, Message: validationMessage}
+		fields[i] = Field{Path: p, Message: fmt.Sprintf("Invalid value for %q.", p)}
 	}
-	write(w, r, http.StatusUnprocessableEntity, "invalid_request_error", "VALIDATION_ERROR", validationMessage, map[string]any{"fields": fields})
+	ValidationFields(w, r, "", fields...)
+}
+
+// ValidationFields is 422 VALIDATION_ERROR with explicit per-field messages.
+func ValidationFields(w http.ResponseWriter, r *http.Request, summary string, fields ...Field) {
+	if summary == "" {
+		if len(fields) == 1 && fields[0].Message != "" {
+			summary = fields[0].Message
+		} else {
+			summary = defaultValidationSummary
+		}
+	}
+	var details any
+	if len(fields) > 0 {
+		details = map[string]any{"fields": fields}
+	}
+	write(w, r, http.StatusUnprocessableEntity, "invalid_request_error", "VALIDATION_ERROR", summary, details)
 }
 
 // ValidationMessage is 422 VALIDATION_ERROR with a specific message (e.g. config reload errors).

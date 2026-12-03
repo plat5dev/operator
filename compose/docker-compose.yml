@@ -15,7 +15,7 @@ services:
       dockerfile: Dockerfile
       target: prod
     ports:
-      - "${OPERATOR_PORT:-5410}:5004"
+      - "${PLAT5_BIND_HOST:-127.0.0.1}:${OPERATOR_PORT:-5410}:5004"
       - "127.0.0.1:8004:8004"
     environment:
       CONFIG_FILE: /etc/operator/operator.yml
@@ -24,6 +24,7 @@ services:
       IDENTITY_INTERNAL_URL: http://identity:3001
       PLAT5_AUDIT_URL: http://audit:3002
       PLAT5_AUDIT_INTERNAL_URL: http://audit:3003
+      OPERATOR_AUDIT_URL: http://operator-audit:5005
       # Plat5 Auth as the operator IdP (emits verified email by default).
       AUTH_ISSUER: http://localhost:5411
       AUTH_JWKS_URI: http://operator-auth:5000/.well-known/jwks.json
@@ -53,7 +54,7 @@ services:
       operator-audit:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8004/health/ready"]
+      test: ["CMD", "/usr/local/bin/operator", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -79,7 +80,7 @@ services:
       operator-audit-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8005/health/ready"]
+      test: ["CMD", "/usr/local/bin/operator-audit", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -121,7 +122,7 @@ services:
       retries: 10
 
   operator-auth-migrate:
-    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.6.0}
+    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.7.0}
     command: ["migrate"]
     environment:
       DATABASE_URL: postgres://auth_owner:auth_owner@operator-postgres:5432/operator_auth?sslmode=disable
@@ -134,9 +135,9 @@ services:
   # The operator IdP: Plat5 Auth in dev mode, its own issuer and database. Never the
   # customer issuer (docs/reference/idp.md).
   operator-auth:
-    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.6.0}
+    image: ghcr.io/plat5dev/auth:${AUTH_VERSION:-v0.7.0}
     ports:
-      - "5411:5000"
+      - "${PLAT5_BIND_HOST:-127.0.0.1}:5411:5000"
     environment:
       DATABASE_URL: postgres://auth_app:auth_app@operator-postgres:5432/operator_auth?sslmode=disable
       INTERNAL_PORT: 5001
@@ -154,7 +155,7 @@ services:
       operator-auth-migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:5001/health/ready"]
+      test: ["CMD", "/usr/local/bin/auth", "healthcheck"]
       interval: 5s
       timeout: 5s
       retries: 12

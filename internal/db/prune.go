@@ -58,9 +58,9 @@ func ParsePruneCutoff(before, olderThan string, now time.Time) (time.Time, error
 	return cutoff, nil
 }
 
-// Prune drops monthly partitions of audit.audit_events strictly older than
-// cutoff. Must run as the schema owner role. When dryRun is true, returns the
-// matching partition names without dropping them.
+// Prune records pruned_through/pruned_xid/pruned_seq in audit_export_state,
+// prunes matching audit_export_index rows, detaches monthly partitions of
+// audit.audit_events CONCURRENTLY, and drops them. Must run as schema owner (O4-1, B-2).
 func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun bool) ([]string, error) {
 	cutoff = monthStartUTC(cutoff)
 
@@ -82,13 +82,13 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 	}
 	defer conn.Release()
 
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('audit.audit_events.partitions'))`); err != nil {
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1, hashtext($2 || '.partitions'))`, partitionLockSpace, Schema); err != nil {
 		return nil, fmt.Errorf("lock audit partitions: %w", err)
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('audit.audit_events.partitions'))`); err != nil {
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, hashtext($2 || '.partitions'))`, partitionLockSpace, Schema); err != nil {
 			_ = conn.Conn().Close(unlockCtx)
 		}
 	}()
@@ -132,16 +132,77 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 	})
 
 	dropped := make([]string, 0, len(targets))
+	if dryRun || len(targets) == 0 {
+		for _, t := range targets {
+			dropped = append(dropped, t.name)
+		}
+		return dropped, nil
+	}
+
+	// Record pruned_through watermark and remove matching audit_export_index rows
+	// BEFORE detaching/dropping partitions so export readers detect pruned gaps (B-2).
+	if err := recordPrunedWatermark(ctx, conn, cutoff); err != nil {
+		return nil, err
+	}
+
+	// Bound lock waits so DETACH CONCURRENTLY / DROP never queues indefinitely.
+	if _, err := conn.Exec(ctx, `SET lock_timeout = '5s'`); err != nil {
+		return nil, fmt.Errorf("set lock_timeout: %w", err)
+	}
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(resetCtx, `RESET lock_timeout`)
+	}()
+
 	for _, t := range targets {
-		if !dryRun {
-			stmt := "DROP TABLE IF EXISTS audit." + pgx.Identifier{t.name}.Sanitize()
-			if _, err := conn.Exec(ctx, stmt); err != nil {
-				return dropped, fmt.Errorf("drop audit.%s: %w", t.name, err)
-			}
+		partIdent := "audit." + pgx.Identifier{t.name}.Sanitize()
+		if _, err := conn.Exec(ctx, "ALTER TABLE audit.audit_events DETACH PARTITION "+partIdent+" CONCURRENTLY"); err != nil {
+			return dropped, fmt.Errorf("detach %s: %w", partIdent, err)
+		}
+		if _, err := conn.Exec(ctx, "DROP TABLE IF EXISTS "+partIdent); err != nil {
+			return dropped, fmt.Errorf("drop %s: %w", partIdent, err)
 		}
 		dropped = append(dropped, t.name)
 	}
 	return dropped, nil
+}
+
+func recordPrunedWatermark(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		var maxXid *string
+		var maxSeq *int64
+		if err := tx.QueryRow(ctx, `
+			SELECT finalized_xid::text, finalized_seq
+			FROM audit.audit_export_index
+			WHERE occurred_at < $1
+			ORDER BY finalized_xid DESC, finalized_seq DESC
+			LIMIT 1
+		`, cutoff).Scan(&maxXid, &maxSeq); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("read max pruned export cursor: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE audit.audit_export_state
+			SET pruned_through = GREATEST(COALESCE(pruned_through, '-infinity'::timestamptz), $1::timestamptz),
+			    pruned_xid = CASE
+			        WHEN $2::xid8 IS NULL THEN pruned_xid
+			        WHEN pruned_xid IS NULL OR ($2::xid8, $3::bigint) > (pruned_xid, COALESCE(pruned_seq, 0)) THEN $2::xid8
+			        ELSE pruned_xid
+			    END,
+			    pruned_seq = CASE
+			        WHEN $2::xid8 IS NULL THEN pruned_seq
+			        WHEN pruned_xid IS NULL OR ($2::xid8, $3::bigint) > (pruned_xid, COALESCE(pruned_seq, 0)) THEN $3::bigint
+			        ELSE pruned_seq
+			    END
+			WHERE id = true
+		`, cutoff, maxXid, maxSeq); err != nil {
+			return fmt.Errorf("update pruned_through watermark: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM audit.audit_export_index WHERE occurred_at < $1`, cutoff); err != nil {
+			return fmt.Errorf("prune audit_export_index: %w", err)
+		}
+		return nil
+	})
 }
 
 func monthStartUTC(t time.Time) time.Time {

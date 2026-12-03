@@ -48,6 +48,9 @@ func TestConfigMigrateAndPrune(t *testing.T) {
 	if _, err := loadConfig("prune", env(map[string]string{"DATABASE_URL": "postgres://o@db/operator"})); err != nil {
 		t.Fatalf("prune: %v", err)
 	}
+	if c, err := loadConfig("healthcheck", env(map[string]string{"INTERNAL_PORT": "9005"})); err != nil || c.InternalPort != "9005" {
+		t.Fatalf("healthcheck: %+v %v", c, err)
+	}
 }
 
 func TestConfigErrors(t *testing.T) {
@@ -55,15 +58,20 @@ func TestConfigErrors(t *testing.T) {
 		cmd string
 		env map[string]string
 	}{
-		"no command":          {"", map[string]string{"DATABASE_URL": "x"}},
-		"unknown command":     {"run", map[string]string{"DATABASE_URL": "x"}},
-		"serve no db":         {"serve", map[string]string{}},
-		"serve bad port":      {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "http"}},
-		"serve port zero":     {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "0"}},
-		"serve port too high": {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "65536"}},
-		"serve port negative": {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "-1"}},
-		"migrate no role":     {"migrate", map[string]string{"DATABASE_URL": "x"}},
-		"migrate no db":       {"migrate", map[string]string{"WRITER_ROLE": "w"}},
+		"no command":              {"", map[string]string{"DATABASE_URL": "x"}},
+		"unknown command":         {"run", map[string]string{"DATABASE_URL": "x"}},
+		"serve no db":             {"serve", map[string]string{}},
+		"serve bad port":          {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "http"}},
+		"serve same port":         {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "5005", "INTERNAL_PORT": "5005"}},
+		"serve port zero":         {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "0"}},
+		"serve port too high":     {"serve", map[string]string{"DATABASE_URL": "x", "PORT": "65536"}},
+		"serve port negative":     {"serve", map[string]string{"DATABASE_URL": "x", "INTERNAL_PORT": "-1"}},
+		"serve bad pending":       {"serve", map[string]string{"DATABASE_URL": "x", "AUDIT_PENDING_TIMEOUT": "100ms"}},
+		"serve req sig without k": {"serve", map[string]string{"DATABASE_URL": "x", "REQUIRE_UPSTREAM_SIGNATURE": "true"}},
+		"serve bad pub key":       {"serve", map[string]string{"DATABASE_URL": "x", "OPERATOR_SIGNING_PUBLIC_KEYS": "not-base64!!!"}},
+		"migrate no role":         {"migrate", map[string]string{"DATABASE_URL": "x"}},
+		"migrate no db":           {"migrate", map[string]string{"WRITER_ROLE": "w"}},
+		"healthcheck bad port":    {"healthcheck", map[string]string{"INTERNAL_PORT": "bad"}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

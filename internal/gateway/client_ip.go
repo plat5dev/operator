@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-// ParseTrustedProxies parses a comma-separated list of IP addresses and CIDRs.
+// ParseTrustedProxies parses a comma-separated list of IP addresses and CIDRs,
+// unmapping IPv4-mapped IPv6 addresses and CIDRs (e.g. ::ffff:10.0.0.0/104 -> 10.0.0.0/8).
 func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -25,7 +26,11 @@ func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("TRUSTED_PROXIES: invalid CIDR %q", item)
 			}
-			out = append(out, p.Masked())
+			p = p.Masked()
+			if addr := p.Addr(); addr.Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96).Masked()
+			}
+			out = append(out, p)
 			continue
 		}
 		addr, err := netip.ParseAddr(item)
@@ -36,6 +41,22 @@ func ParseTrustedProxies(raw string) ([]netip.Prefix, error) {
 		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 	return out, nil
+}
+
+// isTrustedPeer reports whether the direct TCP peer of r is in trusted.
+func isTrustedPeer(r *http.Request, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	peerHost := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		peerHost = host
+	}
+	peerAddr, err := netip.ParseAddr(peerHost)
+	if err != nil {
+		return false
+	}
+	return isTrusted(peerAddr.Unmap(), trusted)
 }
 
 // clientIP resolves the caller's IP: the TCP peer unless the peer is in trustedProxies,

@@ -1,101 +1,61 @@
 package auth
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	plat5cfg "github.com/plat5dev/plat5/pkg/config"
+	plat5auth "github.com/plat5dev/plat5/pkg/config/auth"
 )
 
-// ClaimKeyRe matches valid JWT claim keys (Level 3.1: supports Auth0 URI claims and Cognito keys).
+// ClaimKeyRe matches valid JWT claim keys (supports Auth0 URI claims and Cognito keys).
 var ClaimKeyRe = regexp.MustCompile(`^[\x21-\x7e]{1,256}$`)
 
-// IssuerConfig configures one trusted OIDC / JWT issuer (matches plat5/schema/idp_auth.json).
-type IssuerConfig struct {
-	Name               string            `yaml:"name" json:"name"`
-	Issuer             string            `yaml:"issuer" json:"issuer"`
-	JWKSURI            string            `yaml:"jwks_uri" json:"jwks_uri"`
-	Audiences          []string          `yaml:"audiences" json:"audiences"`
-	SubjectClaim       string            `yaml:"subject_claim" json:"subject_claim"`
-	NameClaims         []string          `yaml:"name_claims" json:"name_claims"`
-	EmailClaim         *string           `yaml:"email_claim" json:"email_claim"`
-	EmailVerifiedClaim *string           `yaml:"email_verified_claim" json:"email_verified_claim"`
-	TrustEmailClaim    bool              `yaml:"trust_email_claim" json:"trust_email_claim"`
-	ScopeClaim         string            `yaml:"scope_claim" json:"scope_claim"`
-	PolicyClaims       map[string]string `yaml:"policy_claims" json:"policy_claims"`
-}
+// IssuerConfig is the canonical multi-issuer OIDC/JWT issuer configuration
+// from github.com/plat5dev/plat5/pkg/config/auth (matching idp_auth.json).
+type IssuerConfig = plat5auth.IDPIssuer
 
-// EffectiveEmailClaim returns the configured email claim key ("email" when omitted, "" when disabled).
-func (c IssuerConfig) EffectiveEmailClaim() string {
-	if c.EmailClaim == nil {
-		return "email"
-	}
-	return *c.EmailClaim
-}
-
-// EffectiveEmailVerifiedClaim returns the configured email_verified claim key ("email_verified" when omitted).
-func (c IssuerConfig) EffectiveEmailVerifiedClaim() string {
-	if c.EmailVerifiedClaim == nil {
-		return "email_verified"
-	}
-	return *c.EmailVerifiedClaim
-}
-
-type rawIDPFile struct {
-	Issuers []IssuerConfig `yaml:"issuers" json:"issuers"`
-}
-
-// LoadIDPConfigFile reads and validates a multi-issuer YAML or JSON file (IDP_CONFIG_FILE).
+// LoadIDPConfigFile reads, parses, and validates a multi-issuer YAML or JSON
+// IDP_CONFIG_FILE using the canonical Plat5 config/auth contract parser.
 func LoadIDPConfigFile(path string) ([]IssuerConfig, error) {
-	raw, err := os.ReadFile(path)
+	cfg, err := plat5auth.LoadIDPConfigFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("IDP_CONFIG_FILE: %w", err)
 	}
-	issuers, err := ParseIDPConfig(raw)
-	if err != nil {
-		return nil, fmt.Errorf("IDP_CONFIG_FILE (%s): %w", path, err)
-	}
-	return issuers, nil
+	return normalizeIssuers(cfg.Issuers)
 }
 
 // ParseIDPConfig parses and validates a YAML/JSON multi-issuer document matching idp_auth.json.
 func ParseIDPConfig(raw []byte) ([]IssuerConfig, error) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errors.New("file is empty; issuers list is required")
-	}
-	var doc rawIDPFile
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+	cfg, errs, err := plat5auth.ParseIDPConfig(raw)
+	if err != nil {
 		return nil, err
 	}
-	if len(doc.Issuers) == 0 {
-		return nil, errors.New("issuers must be a non-empty list")
+	if len(errs) > 0 {
+		return nil, errors.New(plat5cfg.JoinFieldErrors(errs))
 	}
-	seen := make(map[string]bool, len(doc.Issuers))
-	out := make([]IssuerConfig, 0, len(doc.Issuers))
-	for i, ic := range doc.Issuers {
+	return normalizeIssuers(cfg.Issuers)
+}
+
+func normalizeIssuers(in []IssuerConfig) ([]IssuerConfig, error) {
+	out := make([]IssuerConfig, 0, len(in))
+	for i, ic := range in {
 		norm, err := ValidateIssuerConfig(ic, fmt.Sprintf("issuers[%d]", i))
 		if err != nil {
 			return nil, err
 		}
-		if seen[norm.Issuer] {
-			return nil, fmt.Errorf("issuers[%d].issuer: duplicate issuer %q", i, norm.Issuer)
-		}
-		seen[norm.Issuer] = true
 		out = append(out, norm)
 	}
 	return out, nil
 }
 
-// ValidateIssuerConfig validates and normalizes a single IssuerConfig.
+// ValidateIssuerConfig validates and normalizes a single IssuerConfig
+// (used both for single-issuer AUTH_* env shorthand and post-parse normalization).
 func ValidateIssuerConfig(ic IssuerConfig, ctx string) (IssuerConfig, error) {
+	ic.Name = strings.TrimSpace(ic.Name)
 	ic.Issuer = strings.TrimSpace(ic.Issuer)
 	ic.JWKSURI = strings.TrimSpace(ic.JWKSURI)
 	if ic.Issuer == "" {
@@ -146,12 +106,25 @@ func ValidateIssuerConfig(ic IssuerConfig, ctx string) (IssuerConfig, error) {
 		}
 		ic.EmailClaim = &v
 	}
-	if ic.EmailVerifiedClaim != nil {
-		v := strings.TrimSpace(*ic.EmailVerifiedClaim)
-		if v != "" && !ClaimKeyRe.MatchString(v) {
-			return ic, fmt.Errorf("%s.email_verified_claim: invalid claim key %q", ctx, v)
+	ic.EmailVerifiedClaim = strings.TrimSpace(ic.EmailVerifiedClaim)
+	if ic.EmailVerifiedClaim != "" && !ClaimKeyRe.MatchString(ic.EmailVerifiedClaim) {
+		return ic, fmt.Errorf("%s.email_verified_claim: invalid claim key %q", ctx, ic.EmailVerifiedClaim)
+	}
+	if len(ic.AllowedTyp) > 0 {
+		seen := make(map[string]bool, len(ic.AllowedTyp))
+		typs := make([]string, 0, len(ic.AllowedTyp))
+		for j, rawTyp := range ic.AllowedTyp {
+			norm := normalizeTyp(rawTyp)
+			if norm == "" {
+				return ic, fmt.Errorf("%s.allowed_typ[%d] must be non-empty", ctx, j)
+			}
+			if seen[norm] {
+				return ic, fmt.Errorf("%s.allowed_typ[%d]: duplicate token type %q", ctx, j, rawTyp)
+			}
+			seen[norm] = true
+			typs = append(typs, norm)
 		}
-		ic.EmailVerifiedClaim = &v
+		ic.AllowedTyp = typs
 	}
 	if len(ic.PolicyClaims) > 0 {
 		normMap := make(map[string]string, len(ic.PolicyClaims))

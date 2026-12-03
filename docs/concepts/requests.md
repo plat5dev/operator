@@ -103,7 +103,7 @@ Upstream status and body pass through untranslated. An upstream that can't be re
 
 ## Request id and tracing
 
-This gateway generates a request id for every request. A client's `X-Request-ID` is not accepted; the generated id replaces it. The id is sent upstream, to identity, and to AuthZEN, returned on every response, and is the audit event's key. `traceparent` passes through.
+This gateway generates a request id for every request (preserving a valid client `X-Request-ID`, replacing invalid or missing ones). The id is sent upstream, to identity, and to AuthZEN, returned on every response, and is the audit event's key. Inbound W3C `traceparent` is extracted **only** when the direct TCP peer is in `TRUSTED_PROXIES`; raw client `Traceparent`/`Tracestate`/`Baggage` headers are always stripped before the gateway injects its own active trace context upstream.
 
 ## Lists
 
@@ -111,4 +111,4 @@ A service never filters a response by operator, and this gateway never filters a
 
 ## Errors
 
-The Plat5 envelope (Plat5 `docs/reference/errors.md`): clients branch on `code` and HTTP status, and `message` is safe to show. Every case: [`reference/gateway.md`](../reference/gateway.md#errors).
+The Plat5 envelope (Plat5 `docs/reference/standards.md`): clients branch on `code` and HTTP status, and `message` is safe to show. Every case: [`reference/gateway.md`](../reference/gateway.md#errors).

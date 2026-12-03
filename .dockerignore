@@ -1,4 +1,14 @@
 .git
+.github
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jwk
 compose
 docs
 *.md
+*_test.go
+Dockerfile
+.dockerignore

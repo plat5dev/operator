@@ -25,6 +25,11 @@ const (
 	DefaultTimeout = 2 * time.Second
 	maxRespBytes   = 1 << 20
 	maxReasonChars = 512
+	// maxBatchChunk caps each AuthZEN /access/v1/evaluations request so large
+	// batches cannot exceed PDP body limits or stall a single RPC.
+	maxBatchChunk = 50
+	maxBatchItems = 500
+	authorizerLbl = "operator"
 )
 
 // ErrUnavailable means the PDP could not be reached or answered something invalid.
@@ -80,7 +85,7 @@ type Client struct {
 	timeout  time.Duration
 	token    string
 	client   *http.Client
-	evals    *metrics.Counter
+	requests *metrics.Counter
 	duration *metrics.Histogram
 }
 
@@ -89,14 +94,16 @@ func New(cfg Config) *Client {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{
-			Transport: httpx.NewTransport(timeout),
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		httpClient = httpx.NoRedirectClient(httpx.NewTransport(timeout))
+	} else if httpClient.CheckRedirect == nil {
+		cp := *httpClient
+		cp.CheckRedirect = refuseRedirect
+		httpClient = &cp
 	}
 	reg := cfg.Metrics
 	if reg == nil {
@@ -107,14 +114,19 @@ func New(cfg Config) *Client {
 		timeout: timeout,
 		token:   cfg.Token,
 		client:  httpClient,
-		evals: reg.Counter("operator_authorizer_evaluations_total",
-			"AuthZEN evaluations, by decision.", "decision"),
-		duration: reg.Histogram("operator_authorizer_duration_seconds",
-			"Time spent calling the AuthZEN authorizer, by decision.",
-			[]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5}, "decision"),
+		requests: reg.Counter("authorizer_requests_total",
+			"Outbound AuthZEN PDP requests by authorizer, operation and result.",
+			"authorizer", "operation", "result"),
+		duration: reg.Histogram("authorizer_duration_seconds",
+			"Outbound AuthZEN PDP request latency in seconds.",
+			[]float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
+			"authorizer", "operation"),
 	}
-	for _, d := range []string{"allow", "deny", "ok", "error"} {
-		c.evals.Add(0, d)
+	for _, r := range []string{"allow", "deny", "error"} {
+		c.requests.Add(0, authorizerLbl, "evaluation", r)
+	}
+	for _, r := range []string{"ok", "error"} {
+		c.requests.Add(0, authorizerLbl, "evaluations", r)
 	}
 	return c
 }
@@ -124,33 +136,50 @@ func (c *Client) Evaluate(ctx context.Context, req Request) (Result, error) {
 	start := time.Now()
 	body, err := json.Marshal(req)
 	if err != nil {
-		c.observe("error", start)
+		c.observe("evaluation", "error", start)
 		return Result{}, fmt.Errorf("%w: marshal: %v", ErrUnavailable, err)
 	}
 	raw, err := c.post(ctx, "/access/v1/evaluation", reqIDFromContext(req.Context), body)
 	if err != nil {
-		c.observe("error", start)
+		c.observe("evaluation", "error", start)
 		return Result{}, err
 	}
 	var resp evalResponse
 	if err := json.Unmarshal(raw, &resp); err != nil || resp.Decision == nil {
-		c.observe("error", start)
+		c.observe("evaluation", "error", start)
 		return Result{}, fmt.Errorf("%w: invalid evaluation response", ErrUnavailable)
 	}
 	res := Result{Allowed: *resp.Decision, Reason: extractReason(resp.Context)}
 	if res.Allowed {
-		c.observe("allow", start)
+		c.observe("evaluation", "allow", start)
 	} else {
-		c.observe("deny", start)
+		c.observe("evaluation", "deny", start)
 	}
 	return res, nil
 }
 
-// EvaluateBatch calls POST {url}/access/v1/evaluations with execute_all semantics.
+// EvaluateBatch calls POST {url}/access/v1/evaluations with execute_all semantics,
+// chunking large slices into bounded RPCs of maxBatchChunk items.
 func (c *Client) EvaluateBatch(ctx context.Context, subject Subject, reqCtx map[string]any, items []BatchItem) ([]Result, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
+	if len(items) > maxBatchItems {
+		return nil, fmt.Errorf("%w: batch size %d exceeds maximum %d", ErrUnavailable, len(items), maxBatchItems)
+	}
+	out := make([]Result, 0, len(items))
+	for startIdx := 0; startIdx < len(items); startIdx += maxBatchChunk {
+		endIdx := min(startIdx+maxBatchChunk, len(items))
+		chunk, err := c.evaluateBatchChunk(ctx, subject, reqCtx, items[startIdx:endIdx])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
+	}
+	return out, nil
+}
+
+func (c *Client) evaluateBatchChunk(ctx context.Context, subject Subject, reqCtx map[string]any, items []BatchItem) ([]Result, error) {
 	start := time.Now()
 	payload := struct {
 		Subject     Subject        `json:"subject"`
@@ -165,30 +194,30 @@ func (c *Client) EvaluateBatch(ctx context.Context, subject Subject, reqCtx map[
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		c.observe("error", start)
+		c.observe("evaluations", "error", start)
 		return nil, fmt.Errorf("%w: marshal batch: %v", ErrUnavailable, err)
 	}
 	raw, err := c.post(ctx, "/access/v1/evaluations", reqIDFromContext(reqCtx), body)
 	if err != nil {
-		c.observe("error", start)
+		c.observe("evaluations", "error", start)
 		return nil, err
 	}
 	var resp struct {
 		Evaluations []evalResponse `json:"evaluations"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.Evaluations) != len(items) {
-		c.observe("error", start)
+		c.observe("evaluations", "error", start)
 		return nil, fmt.Errorf("%w: invalid batch evaluation response", ErrUnavailable)
 	}
 	out := make([]Result, len(items))
 	for i, ev := range resp.Evaluations {
 		if ev.Decision == nil {
-			c.observe("error", start)
+			c.observe("evaluations", "error", start)
 			return nil, fmt.Errorf("%w: missing decision at index %d", ErrUnavailable, i)
 		}
 		out[i] = Result{Allowed: *ev.Decision, Reason: extractReason(ev.Context)}
 	}
-	c.observe("ok", start)
+	c.observe("evaluations", "ok", start)
 	return out, nil
 }
 
@@ -222,16 +251,19 @@ func (c *Client) post(ctx context.Context, path, requestID string, body []byte) 
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, res.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, maxRespBytes))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxRespBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read: %v", ErrUnavailable, err)
+	}
+	if len(raw) > maxRespBytes {
+		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrUnavailable, maxRespBytes)
 	}
 	return raw, nil
 }
 
-func (c *Client) observe(decision string, start time.Time) {
-	c.evals.Inc(decision)
-	c.duration.Observe(time.Since(start).Seconds(), decision)
+func (c *Client) observe(operation, result string, start time.Time) {
+	c.requests.Inc(authorizerLbl, operation, result)
+	c.duration.Observe(time.Since(start).Seconds(), authorizerLbl, operation)
 }
 
 func reqIDFromContext(m map[string]any) string {

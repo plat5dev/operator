@@ -1,21 +1,31 @@
 # Production stack: pulls ghcr.io/plat5dev/operator and ghcr.io/plat5dev/operator-audit at
-# ${OPERATOR_VERSION}. Copy .env.template to .env.
+# ${OPERATOR_VERSION}. Copy .env.template to .env (defaults COMPOSE_PROFILES=audit).
 # Build locally instead: add -f docker-compose.prod.build.yml and --build.
-# Audit off: set AUDIT_MODE=off and start only the gateway (up -d operator).
+# Audit off: set AUDIT_MODE=off and omit `audit` from COMPOSE_PROFILES.
 name: operator
+
+networks:
+  operator:
+    driver: bridge
+  operator_internal:
+    driver: bridge
+    internal: true
 
 services:
   operator:
     image: ghcr.io/plat5dev/operator:${OPERATOR_VERSION:?set OPERATOR_VERSION}
     ports:
-      - "127.0.0.1:5004:5004"
+      # Loopback by default; terminate TLS in a reverse proxy on the host.
+      - "${OPERATOR_BIND_ADDR:-127.0.0.1}:5004:5004"
     environment:
-      CONFIG_FILE: ${CONFIG_FILE:-/operator.yml}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CONFIG_FILE: ${CONFIG_FILE:-/etc/operator/operator.yml}
       CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-}
       IDENTITY_URL: ${IDENTITY_URL:-}
       IDENTITY_INTERNAL_URL: ${IDENTITY_INTERNAL_URL:-}
       PLAT5_AUDIT_URL: ${PLAT5_AUDIT_URL:-}
       PLAT5_AUDIT_INTERNAL_URL: ${PLAT5_AUDIT_INTERNAL_URL:-}
+      OPERATOR_AUDIT_URL: ${OPERATOR_AUDIT_URL:-http://operator-audit:5005}
       AUTHORIZER_MODE: ${AUTHORIZER_MODE:-}
       AUTHORIZER_URL: ${AUTHORIZER_URL:-}
       AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-}
@@ -25,6 +35,7 @@ services:
       AUTH_ISSUER: ${AUTH_ISSUER:-}
       AUTH_JWKS_URI: ${AUTH_JWKS_URI:-}
       AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:-}
+      AUTH_ALLOWED_TYP: ${AUTH_ALLOWED_TYP:-}
       AUTH_OPERATOR_ID_CLAIM: ${AUTH_OPERATOR_ID_CLAIM:-}
       AUTH_OPERATOR_EMAIL_CLAIM: ${AUTH_OPERATOR_EMAIL_CLAIM:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
@@ -32,14 +43,27 @@ services:
       UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-30s}
       AUDIT_MODE: ${AUDIT_MODE:-sync}
       AUDIT_URL: ${AUDIT_URL:-http://operator-audit:8005}
-      UPSTREAM_SIGNING_KEY: ${UPSTREAM_SIGNING_KEY:-}
-      UPSTREAM_SIGNING_KEY_ID: ${UPSTREAM_SIGNING_KEY_ID:-}
+      # Per-plane Ed25519 request signing key (S-2; distinct from customer gateway UPSTREAM_SIGNING_KEY).
+      OPERATOR_UPSTREAM_SIGNING_KEY: ${OPERATOR_UPSTREAM_SIGNING_KEY:-}
+      OPERATOR_UPSTREAM_SIGNING_KEY_ID: ${OPERATOR_UPSTREAM_SIGNING_KEY_ID:-}
       OTEL_SERVICE_NAME: operator
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=operator,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    volumes:
+      - ${OPERATOR_CONFIG_DIR:-./config}:/etc/operator:ro
+    networks:
+      - operator
+      - operator_internal
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8004/health/ready"]
+      test: ["CMD", "/usr/local/bin/operator", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -49,18 +73,31 @@ services:
 
   operator-audit:
     image: ghcr.io/plat5dev/operator-audit:${OPERATOR_VERSION:?set OPERATOR_VERSION}
+    profiles: ["audit"]
     command: ["serve"]
     environment:
-      DATABASE_URL: postgres://audit_writer:${AUDIT_WRITER_PASSWORD:?set AUDIT_WRITER_PASSWORD}@operator-postgres:5432/operator?sslmode=disable
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: ${OPERATOR_AUDIT_DATABASE_URL:-postgres://audit_writer:${AUDIT_WRITER_PASSWORD:-}@operator-postgres:5432/operator?sslmode=disable}
+      OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       OTEL_SERVICE_NAME: operator-audit
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=operator,deployment.environment=prod
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_METRIC_EXPORT_INTERVAL: ${OTEL_METRIC_EXPORT_INTERVAL:-}
+    networks:
+      - operator_internal
     depends_on:
       operator-audit-migrate:
         condition: service_completed_successfully
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8005/health/ready"]
+      test: ["CMD", "/usr/local/bin/operator-audit", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -69,10 +106,13 @@ services:
 
   operator-audit-migrate:
     image: ghcr.io/plat5dev/operator-audit:${OPERATOR_VERSION:?set OPERATOR_VERSION}
+    profiles: ["audit"]
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgres://audit_owner:${AUDIT_OWNER_PASSWORD:?set AUDIT_OWNER_PASSWORD}@operator-postgres:5432/operator?sslmode=disable
+      DATABASE_URL: ${OPERATOR_AUDIT_OWNER_DATABASE_URL:-postgres://audit_owner:${AUDIT_OWNER_PASSWORD:-}@operator-postgres:5432/operator?sslmode=disable}
       WRITER_ROLE: audit_writer
+    networks:
+      - operator_internal
     depends_on:
       operator-postgres:
         condition: service_healthy
@@ -80,15 +120,24 @@ services:
 
   # The operator plane's Postgres. Never Plat5's.
   operator-postgres:
-    image: postgres:17
+    image: postgres:17.5-alpine
+    profiles: ["audit"]
     environment:
-      POSTGRES_PASSWORD: ${OPERATOR_POSTGRES_PASSWORD:?set OPERATOR_POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${OPERATOR_POSTGRES_PASSWORD:-}
       POSTGRES_DB: operator
-      AUDIT_OWNER_PASSWORD: ${AUDIT_OWNER_PASSWORD:?set AUDIT_OWNER_PASSWORD}
-      AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:?set AUDIT_WRITER_PASSWORD}
+      AUDIT_OWNER_PASSWORD: ${AUDIT_OWNER_PASSWORD:-}
+      AUDIT_WRITER_PASSWORD: ${AUDIT_WRITER_PASSWORD:-}
     volumes:
       - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-audit-roles.sh:ro
       - operator-postgres:/var/lib/postgresql/data
+    networks:
+      - operator_internal
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres", "-d", "operator"]
       interval: 10s

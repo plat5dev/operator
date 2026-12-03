@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -18,101 +19,32 @@ import (
 	"github.com/plat5dev/operator/internal/apierr"
 )
 
-// memStore keeps events in memory with the store's write rules.
-type memStore struct {
-	events          map[string]*Event
-	intentErr       error
-	outcomeErr      error
-	listErr         error
-	exportErr       error
-	exportHead      int64
-	exportHeadCalls int
-	exportEvents    []*Event
-	exportMore      bool
-	exportAfter     int64
-	exportLimit     int
-	filter          Filter
+// faultStore is a thin error-injection wrapper strictly for testing 503 vs 500
+// error mapping; all functional handler tests run against real Postgres (Q-2).
+type faultStore struct {
+	err error
 }
 
-func (m *memStore) CreateIntent(_ context.Context, in *Intent) (bool, int64, error) {
-	if m.intentErr != nil {
-		return false, 0, m.intentErr
-	}
-	if m.events == nil {
-		m.events = map[string]*Event{}
-	}
-	if _, ok := m.events[in.RequestID]; ok {
-		return false, 0, nil
-	}
-	e := &Event{ID: newID(in.OccurredAt), Intent: *in}
-	var seq int64
-	if e.Outcome == "" || e.Outcome == OutcomePending {
-		e.Outcome = OutcomePending
-	} else {
-		m.exportHead++
-		seq = m.exportHead
-		s := seq
-		e.FinalizedSeq = &s
-	}
-	m.events[in.RequestID] = e
-	return true, seq, nil
-}
+func (f *faultStore) CreateIntent(context.Context, *Intent) (bool, error)         { return false, f.err }
+func (f *faultStore) ApplyOutcome(context.Context, string, *Outcome) (bool, error) { return false, f.err }
+func (f *faultStore) List(context.Context, Filter) ([]*Event, bool, error)        { return nil, false, f.err }
+func (f *faultStore) ExportHead(context.Context) (Cursor, error)                  { return Cursor{}, f.err }
+func (f *faultStore) ExportStatus(context.Context) (ExportStatus, error)          { return ExportStatus{}, f.err }
+func (f *faultStore) Export(context.Context, Cursor, int) ([]*Event, bool, error) { return nil, false, f.err }
 
-func (m *memStore) ApplyOutcome(_ context.Context, requestID string, out *Outcome) (bool, int64, error) {
-	if m.outcomeErr != nil {
-		return false, 0, m.outcomeErr
-	}
-	e, ok := m.events[requestID]
-	if !ok {
-		return false, 0, ErrNotFound
-	}
-	if e.Outcome != OutcomePending {
-		return false, 0, nil
-	}
-	m.exportHead++
-	seq := m.exportHead
-	s := seq
-	e.FinalizedSeq = &s
-	e.Outcome, e.Status, e.ResponseBytes, e.Details, e.CreatedID = out.Outcome, out.Status, &out.ResponseBytes, out.Details, out.CreatedID
-	return true, seq, nil
-}
-
-func (m *memStore) List(_ context.Context, f Filter) ([]*Event, bool, error) {
-	m.filter = f
-	var out []*Event
-	for _, e := range m.events {
-		out = append(out, e)
-	}
-	return out, false, m.listErr
-}
-
-func (m *memStore) ExportHead(_ context.Context) (int64, error) {
-	m.exportHeadCalls++
-	if m.exportErr != nil {
-		return 0, m.exportErr
-	}
-	return m.exportHead, nil
-}
-
-func (m *memStore) Export(_ context.Context, after int64, limit int) ([]*Event, bool, error) {
-	if m.exportErr != nil {
-		return nil, false, m.exportErr
-	}
-	m.exportAfter = after
-	m.exportLimit = limit
-	return m.exportEvents, m.exportMore, nil
-}
-
-func mux(s store) http.Handler {
+func newHandlerMux(s store, fixedNow time.Time) (*Handler, http.Handler) {
 	h := NewHandler(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	h.wait = 25 * time.Millisecond
-	h.now = func() time.Time { return now }
+	h.wait = 40 * time.Millisecond
+	if !fixedNow.IsZero() {
+		h.now = func() time.Time { return fixedNow }
+	}
 	m := http.NewServeMux()
 	h.MountInternal(m)
 	h.MountPublic(m)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.ServeHTTP(w, r.WithContext(apierr.WithRequestID(r.Context(), "req")))
 	})
+	return h, srv
 }
 
 func call(h http.Handler, method, target, body string) *httptest.ResponseRecorder {
@@ -122,7 +54,7 @@ func call(h http.Handler, method, target, body string) *httptest.ResponseRecorde
 	return w
 }
 
-func code(t *testing.T, w *httptest.ResponseRecorder) string {
+func errEnvelope(t *testing.T, w *httptest.ResponseRecorder) (string, map[string]any) {
 	t.Helper()
 	var e struct {
 		Error struct {
@@ -133,13 +65,34 @@ func code(t *testing.T, w *httptest.ResponseRecorder) string {
 	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
 		t.Fatalf("body %q: %v", w.Body, err)
 	}
-	return e.Error.Code
+	return e.Error.Code, e.Error.Details
 }
 
-func TestIntentThenOutcome(t *testing.T) {
-	s := &memStore{}
-	h := mux(s)
-	body := string(intentJSON(t, nil))
+func code(t *testing.T, w *httptest.ResponseRecorder) string {
+	c, _ := errEnvelope(t, w)
+	return c
+}
+
+func liveIntentJSON(t *testing.T, at time.Time, over map[string]any) string {
+	t.Helper()
+	if over == nil {
+		over = map[string]any{}
+	}
+	cp := map[string]any{
+		"occurred_at": at.UTC().Format("2006-01-02T15:04:05.000Z"),
+	}
+	for k, v := range over {
+		cp[k] = v
+	}
+	return string(intentJSON(t, cp))
+}
+
+func TestIntentThenOutcomeAndPayloadLimit(t *testing.T) {
+	s := writerStore(t)
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	_, h := newHandlerMux(s, at)
+	body := liveIntentJSON(t, at, nil)
+
 	if w := call(h, "PUT", "/internal/events/r1", body); w.Code != 201 {
 		t.Fatalf("intent %d %s", w.Code, w.Body)
 	}
@@ -147,7 +100,14 @@ func TestIntentThenOutcome(t *testing.T) {
 		t.Fatalf("retried intent %d", w.Code)
 	}
 	if w := call(h, "PUT", "/internal/events/r2", `{"method":"GET"}`); w.Code != 422 || code(t, w) != "VALIDATION_ERROR" {
-		t.Fatalf("bad intent %d", w.Code)
+		t.Fatalf("bad intent %d %s", w.Code, w.Body)
+	}
+	// Oversized body (> 64 KiB) returns 413 PAYLOAD_TOO_LARGE with max_size_bytes.
+	oversized := `{"pad":"` + strings.Repeat("a", maxBodyBytes+100) + `"}`
+	wBig := call(h, "PUT", "/internal/events/r-big", oversized)
+	cBig, detBig := errEnvelope(t, wBig)
+	if wBig.Code != 413 || cBig != "PAYLOAD_TOO_LARGE" || detBig["max_size_bytes"] != float64(maxBodyBytes) {
+		t.Fatalf("oversized body: status=%d code=%s details=%+v", wBig.Code, cBig, detBig)
 	}
 
 	outcome := `{"outcome":"responded","status":200,"response_bytes":3,"details":{"a":1},"created_id":null}`
@@ -157,8 +117,9 @@ func TestIntentThenOutcome(t *testing.T) {
 	if w := call(h, "PATCH", "/internal/events/r1", `{"outcome":"rejected","status":503,"response_bytes":0}`); w.Code != 204 {
 		t.Fatalf("second outcome %d", w.Code)
 	}
-	if s.events["r1"].Outcome != OutcomeResponded {
-		t.Fatal("a final event changed")
+	stored, _, err := s.List(context.Background(), Filter{Limit: 10, RequestID: "r1"})
+	if err != nil || len(stored) != 1 || stored[0].Outcome != OutcomeResponded {
+		t.Fatalf("a final event changed: %+v %v", stored, err)
 	}
 	if w := call(h, "PATCH", "/internal/events/r9", outcome); w.Code != 404 {
 		t.Fatalf("no intent %d", w.Code)
@@ -169,16 +130,16 @@ func TestIntentThenOutcome(t *testing.T) {
 }
 
 func TestList(t *testing.T) {
-	s := &memStore{}
-	h := mux(s)
-	call(h, "PUT", "/internal/events/r1", string(intentJSON(t, nil)))
+	s := writerStore(t)
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	_, h := newHandlerMux(s, at)
+	if w := call(h, "PUT", "/internal/events/r1", liveIntentJSON(t, at, nil)); w.Code != 201 {
+		t.Fatalf("put %d %s", w.Code, w.Body)
+	}
 
 	w := call(h, "GET", "/operator-audit-events?operator_id=op_1&limit=10", "")
 	if w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
-	}
-	if s.filter.OperatorID != "op_1" || s.filter.Limit != 10 {
-		t.Fatalf("filter %+v", s.filter)
 	}
 	var got struct {
 		AuditEvents []map[string]any `json:"audit_events"`
@@ -191,7 +152,7 @@ func TestList(t *testing.T) {
 		t.Fatalf("%s", w.Body)
 	}
 	e := got.AuditEvents[0]
-	if e["occurred_at"] != "2026-10-09T18:30:00.123Z" || e["outcome"] != "pending" {
+	if e["occurred_at"] != at.Format("2006-01-02T15:04:05.000Z") || e["outcome"] != "pending" {
 		t.Fatalf("%v", e)
 	}
 	for _, k := range []string{"status", "response_bytes", "details", "created_id", "path"} {
@@ -214,10 +175,6 @@ func TestList(t *testing.T) {
 
 	if w := call(h, "GET", "/operator-audit-events?organization_id=x", ""); w.Code != 422 {
 		t.Fatalf("unknown filter %d", w.Code)
-	}
-	s.listErr = errors.New("down")
-	if w := call(h, "GET", "/operator-audit-events", ""); w.Code != 500 || code(t, w) != "INTERNAL_ERROR" {
-		t.Fatalf("store error %d", w.Code)
 	}
 }
 
@@ -243,9 +200,7 @@ func TestStoreErrorMapping(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := &memStore{intentErr: c.err, outcomeErr: c.err, listErr: c.err, exportErr: c.err}
-			h := mux(s)
-
+			_, h := newHandlerMux(&faultStore{err: c.err}, now)
 			for _, req := range []struct {
 				method, target, body string
 			}{
@@ -263,43 +218,42 @@ func TestStoreErrorMapping(t *testing.T) {
 	}
 }
 
-func TestExport(t *testing.T) {
-	seq := int64(7)
-	status := 200
-	path := "/nodes"
-	s := &memStore{
-		exportEvents: []*Event{{
-			ID:           newID(now),
-			FinalizedSeq: &seq,
-			Intent: Intent{
-				RequestID:  "r-exp-1",
-				OccurredAt: now,
-				Actor:      Actor{Issuer: "https://idp", OperatorID: "op_1"},
-				Method:     "GET",
-				Path:       &path,
-				IP:         "10.0.0.1",
-				Outcome:    OutcomeResponded,
-				Status:     &status,
-			},
-		}},
-		exportHead: 7,
-		exportMore: true,
-	}
-	h := mux(s)
+func TestExportAndCursors(t *testing.T) {
+	owner, writer := requirePostgres(t)
+	s := NewStore(writer)
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	_, h := newHandlerMux(s, at)
 
-	w := call(h, "GET", "/internal/events?after=6&limit=5000", "")
+	// Write two single-write finalized events.
+	for _, reqID := range []string{"exp1", "exp2"} {
+		body := liveIntentJSON(t, at, map[string]any{
+			"outcome":        "rejected",
+			"status":         403,
+			"response_bytes": 0,
+		})
+		if w := call(h, "PUT", "/internal/events/"+reqID, body); w.Code != 201 {
+			t.Fatalf("put %s: %d %s", reqID, w.Code, w.Body)
+		}
+	}
+
+	// Wait briefly until Postgres cluster-wide pg_snapshot_xmin advances past both
+	// commits (matters when parallel package tests run DDL against the same cluster).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st, err := s.ExportStatus(context.Background())
+		if err == nil && st.Head.Seq >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for xmin visibility of 2 events: st=%+v err=%v", st, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// First page of 1 event returns opaque <timeline>:<xid8>:<seq> cursor and has_more=true.
+	w := call(h, "GET", "/internal/events?limit=1", "")
 	if w.Code != 200 {
-		t.Fatalf("export: %d %s", w.Code, w.Body)
-	}
-	if s.exportAfter != 6 || s.exportLimit != maxExportLimit {
-		t.Fatalf("parsed export: after=%d limit=%d", s.exportAfter, s.exportLimit)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
-		t.Fatal(err)
-	}
-	if _, hasCursor := raw["cursor"]; hasCursor {
-		t.Fatalf("export response must not carry top-level cursor: %s", w.Body)
+		t.Fatalf("export page 1: %d %s", w.Code, w.Body)
 	}
 	var resp struct {
 		AuditEvents []map[string]any `json:"audit_events"`
@@ -308,26 +262,69 @@ func TestExport(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["seq"] != "7" {
-		t.Fatalf("export response: %s", w.Body)
+	if !resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["request_id"] != "exp1" {
+		t.Fatalf("page 1 = %s", w.Body)
+	}
+	c1Str, _ := resp.AuditEvents[0]["seq"].(string)
+	if _, err := ParseCursor(c1Str); err != nil {
+		t.Fatalf("parse cursor %q: %v", c1Str, err)
 	}
 
-	// Cursor ahead -> 409 CURSOR_AHEAD immediately.
-	if w := call(h, "GET", "/internal/events?after=99", ""); w.Code != 409 || code(t, w) != "CURSOR_AHEAD" {
-		t.Fatalf("cursor ahead: %d %s", w.Code, w.Body)
+	// Second page starting after c1 returns exp2 and has_more=false.
+	w2 := call(h, "GET", "/internal/events?after="+url.QueryEscape(c1Str)+"&limit=5000", "")
+	if w2.Code != 200 {
+		t.Fatalf("export page 2: %d %s", w2.Code, w2.Body)
 	}
+	resp.AuditEvents = nil
+	if err := json.Unmarshal(w2.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.HasMore || len(resp.AuditEvents) != 1 || resp.AuditEvents[0]["request_id"] != "exp2" {
+		t.Fatalf("page 2 = %s", w2.Body)
+	}
+	c2Str := resp.AuditEvents[0]["seq"].(string)
+	c2, _ := ParseCursor(c2Str)
 
-	// Caught up (no events past after) -> long-polls and returns 204.
-	s.exportEvents = nil
-	s.exportMore = false
-	if w := call(h, "GET", "/internal/events?after=7", ""); w.Code != 204 {
+	// Caught up at c2 -> long-polls and returns 204.
+	if w := call(h, "GET", "/internal/events?after="+url.QueryEscape(c2Str), ""); w.Code != 204 {
 		t.Fatalf("caught up: want 204, got %d %s", w.Code, w.Body)
 	}
 
+	// Cursor ahead on same timeline -> 409 CURSOR_AHEAD reason=ahead.
+	ahead := Cursor{Timeline: c2.Timeline, Xid: c2.Xid + 1000, Seq: c2.Seq + 1}.String()
+	wAhead := call(h, "GET", "/internal/events?after="+url.QueryEscape(ahead), "")
+	cAhead, detAhead := errEnvelope(t, wAhead)
+	if wAhead.Code != 409 || cAhead != "CURSOR_AHEAD" || detAhead["reason"] != "ahead" {
+		t.Fatalf("ahead: %d %s %+v", wAhead.Code, cAhead, detAhead)
+	}
+
+	// Different timeline (PITR fork) -> 409 CURSOR_AHEAD reason=timeline_mismatch.
+	forked := Cursor{Timeline: "different_timeline_id", Xid: 1, Seq: 1}.String()
+	wFork := call(h, "GET", "/internal/events?after="+url.QueryEscape(forked), "")
+	cFork, detFork := errEnvelope(t, wFork)
+	if wFork.Code != 409 || cFork != "CURSOR_AHEAD" || detFork["reason"] != "timeline_mismatch" {
+		t.Fatalf("timeline_mismatch: %d %s %+v", wFork.Code, cFork, detFork)
+	}
+
+	// Pruned cursor behind pruned watermark -> 409 CURSOR_AHEAD reason=pruned with pruned_through.
+	prunedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := owner.Exec(context.Background(), `
+		UPDATE audit.audit_export_state
+		SET pruned_through = $1, pruned_xid = $2::xid8, pruned_seq = $3
+		WHERE id = true
+	`, prunedAt, c2.Xid, c2.Seq); err != nil {
+		t.Fatal(err)
+	}
+	wPruned := call(h, "GET", "/internal/events?after="+url.QueryEscape(c1Str), "")
+	cPruned, detPruned := errEnvelope(t, wPruned)
+	if wPruned.Code != 409 || cPruned != "CURSOR_AHEAD" || detPruned["reason"] != "pruned" || detPruned["pruned_through"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("pruned: %d %s %+v", wPruned.Code, cPruned, detPruned)
+	}
+
 	for name, q := range map[string]string{
-		"zero after":    "?after=0",
-		"leading zero":  "?after=01",
-		"negative":      "?after=-1",
+		"bare int":      "?after=123",
+		"empty after":   "?after=",
+		"negative seq":  "?after=tl:1:-1",
 		"non-int after": "?after=abc",
 		"zero limit":    "?limit=0",
 		"unknown":       "?foo=bar",
@@ -341,81 +338,55 @@ func TestExport(t *testing.T) {
 	}
 }
 
-func TestSingleWriteFinalizedIntentAdvancesHead(t *testing.T) {
-	s := &memStore{}
-	h := NewHandler(s, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	h.wait = 25 * time.Millisecond
-	h.now = func() time.Time { return now }
-	m := http.NewServeMux()
-	h.MountInternal(m)
-	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		m.ServeHTTP(w, r.WithContext(apierr.WithRequestID(r.Context(), "req")))
+func TestSingleWriteFinalizedIntentWakesFollowWaiter(t *testing.T) {
+	s := writerStore(t)
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	handler, srv := newHandlerMux(s, at)
+	handler.wait = time.Second
+
+	followCtx, cancelFollow := context.WithCancel(context.Background())
+	followDone := make(chan struct{})
+	go func() {
+		defer close(followDone)
+		handler.Head().Follow(followCtx, s.ExportHead, 50*time.Millisecond, nil)
+	}()
+	t.Cleanup(func() {
+		cancelFollow()
+		<-followDone
 	})
 
 	// Pending intent with outcome fields is rejected with 422.
-	badBody := string(intentJSON(t, map[string]any{"status": 404}))
+	badBody := liveIntentJSON(t, at, map[string]any{"status": 404})
 	if w := call(srv, "PUT", "/internal/events/bad1", badBody); w.Code != 422 {
 		t.Fatalf("pending with status: got %d, want 422", w.Code)
 	}
 
-	// Single-write finalized intent wakes a waiter on Head without calling ExportHead.
 	woke := make(chan bool, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		woke <- h.Head().WaitPast(ctx, 0)
+		woke <- handler.Head().WaitPast(ctx, Cursor{})
 	}()
 
-	finalBody := string(intentJSON(t, map[string]any{
+	finalBody := liveIntentJSON(t, at, map[string]any{
 		"outcome":        "rejected",
 		"status":         404,
 		"response_bytes": 0,
-	}))
+	})
 	if w := call(srv, "PUT", "/internal/events/fin1", finalBody); w.Code != 201 {
 		t.Fatalf("single-write put: got %d %s", w.Code, w.Body)
 	}
 	if !<-woke {
-		t.Fatal("single-write finalized PUT did not advance Head")
+		t.Fatal("single-write finalized PUT did not wake Follow waiter")
 	}
-	if s.exportHeadCalls != 0 {
-		t.Fatalf("PutIntent called ExportHead %d times, want 0", s.exportHeadCalls)
-	}
-	e := s.events["fin1"]
-	if e == nil || e.Outcome != OutcomeRejected || e.Status == nil || *e.Status != 404 || e.FinalizedSeq == nil || *e.FinalizedSeq != 1 {
-		t.Fatalf("stored event = %+v", e)
-	}
-
-	// Retry is idempotent (200) and does not advance seq.
+	// Retry is idempotent (200).
 	if w := call(srv, "PUT", "/internal/events/fin1", finalBody); w.Code != 200 {
 		t.Fatalf("retry single-write put: got %d", w.Code)
-	}
-	if s.exportHead != 1 {
-		t.Fatalf("retry advanced head to %d", s.exportHead)
-	}
-
-	// Two-step PUT + PATCH also advances Head without calling ExportHead.
-	if w := call(srv, "PUT", "/internal/events/two1", string(intentJSON(t, nil))); w.Code != 201 {
-		t.Fatalf("pending put: got %d", w.Code)
-	}
-	woke2 := make(chan bool, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		woke2 <- h.Head().WaitPast(ctx, 1)
-	}()
-	if w := call(srv, "PATCH", "/internal/events/two1", `{"outcome":"responded","status":200,"response_bytes":5}`); w.Code != 204 {
-		t.Fatalf("patch: got %d %s", w.Code, w.Body)
-	}
-	if !<-woke2 {
-		t.Fatal("PatchOutcome did not advance Head")
-	}
-	if s.exportHeadCalls != 0 {
-		t.Fatalf("PatchOutcome called ExportHead %d times, want 0", s.exportHeadCalls)
 	}
 }
 
 func TestRoutesManifest(t *testing.T) {
-	srv := mux(&memStore{})
+	_, srv := newHandlerMux(&faultStore{}, now)
 	w := call(srv, "GET", "/internal/routes", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /internal/routes status=%d body=%s", w.Code, w.Body.String())

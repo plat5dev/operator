@@ -19,6 +19,7 @@ import (
 
 	"github.com/plat5dev/operator/internal/audit"
 	"github.com/plat5dev/operator/internal/auth"
+	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/identity"
 	"github.com/plat5dev/operator/internal/metrics"
 	"github.com/plat5dev/operator/internal/routes"
@@ -78,7 +79,7 @@ var tree = map[string]identity.Node{
 var parents = map[string]string{projectID: orgID, costCenterID: projectID}
 
 func (fakeIdentity) Chain(_ context.Context, nodeID, requestID string) ([]identity.Node, error) {
-	if !generatedID.MatchString(requestID) {
+	if !httpx.ValidRequestID(requestID) {
 		return nil, errors.New("no request id")
 	}
 	if nodeID == downNodeID {
@@ -345,8 +346,8 @@ func TestForward(t *testing.T) {
 		t.Fatalf("status %d body %q", w.Code, w.Body)
 	}
 	id := w.Header().Get("X-Request-ID")
-	if got := w.Header().Values("X-Request-ID"); len(got) != 1 || !generatedID.MatchString(id) {
-		t.Fatalf("response X-Request-ID = %v", got)
+	if got := w.Header().Values("X-Request-ID"); len(got) != 1 || id != "client-id.1" {
+		t.Fatalf("response X-Request-ID = %v, want [client-id.1]", got)
 	}
 	if w.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("upstream CORS header leaked")
@@ -383,8 +384,9 @@ func TestForward(t *testing.T) {
 	if s.Header.Get("X-Request-ID") != id {
 		t.Fatalf("upstream X-Request-ID = %q", s.Header.Get("X-Request-ID"))
 	}
-	if s.Header.Get("traceparent") == "" {
-		t.Fatal("traceparent dropped")
+	// Peer is NOT in TRUSTED_PROXIES, so client traceparent must NOT be trusted/propagated (B-3).
+	if s.Header.Get("traceparent") == "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" {
+		t.Fatal("untrusted client traceparent was propagated upstream")
 	}
 	wantPlat5 := map[string]string{
 		"X-Plat5-Organization-Id": orgID,
@@ -396,13 +398,20 @@ func TestForward(t *testing.T) {
 	line := lastLog(t, logs)
 	want := map[string]any{
 		"msg": "request", "request_id": id, "method": "PATCH", "status": float64(418),
-		"operator_id": "op_1", "operator_email": "a@x.test", "service": "identity", "route": "/nodes/{node_id}",
+		"operator_id": "op_1", "service": "identity", "route": "/nodes/{node_id}",
 		"root_id": orgID, "node_id": projectID, "reason": "INC-412",
 	}
 	for k, v := range want {
 		if line[k] != v {
 			t.Errorf("log %s = %v, want %v", k, line[k], v)
 		}
+	}
+	// Stdout logs must not leak operator_email or params PII (B-5).
+	if _, leaked := line["operator_email"]; leaked {
+		t.Errorf("operator_email leaked into stdout log: %+v", line)
+	}
+	if _, leaked := line["params"]; leaked {
+		t.Errorf("params leaked into stdout log: %+v", line)
 	}
 }
 
@@ -558,11 +567,17 @@ func TestKindHeader(t *testing.T) {
 
 var generatedID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-func TestRequestIDAlwaysGenerated(t *testing.T) {
+func TestRequestIDPreservedOrGenerated(t *testing.T) {
 	up := newUpstream(t, nil)
 	h, _ := setup(t, up.srv.URL, fakeAuth{}, 0)
+	// Valid client X-Request-ID is preserved end-to-end.
+	w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good", "X-Request-ID": "client-id.1"})
+	if id := w.Header().Get("X-Request-ID"); id != "client-id.1" || up.seen().Header.Get("X-Request-ID") != "client-id.1" {
+		t.Fatalf("valid client id not preserved: resp=%q upstream=%q", id, up.seen().Header.Get("X-Request-ID"))
+	}
+	// Missing or invalid client X-Request-ID generates a fresh 32-hex ID.
 	seen := map[string]bool{}
-	for _, client := range []string{"", "client-id.1", "bad id\n"} {
+	for _, client := range []string{"", "bad id\n", strings.Repeat("x", 129)} {
 		w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good", "X-Request-ID": client})
 		id := w.Header().Get("X-Request-ID")
 		if !generatedID.MatchString(id) || seen[id] || up.seen().Header.Get("X-Request-ID") != id {

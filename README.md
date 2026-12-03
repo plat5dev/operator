@@ -4,7 +4,7 @@ Headless gateway for a Plat5 deployment's operators. Operators authenticate with
 
 Plat5's gateway resolves slugs and sends services the caller's member id. This gateway checks an operator JWT, resolves any route node's chain in Plat5 identity, records the request in the operator audit log, evaluates live OpenID AuthZEN 1.0 authorization (or runs with `authorizer.mode: disabled`), strips `/services/{service}`, and forwards the service's own path with the chain and `X-Plat5-Operator-Id`. An operator can act as a member (`X-Plat5-As-Member: <member_id>`) on node-scoped routes and attach a ticket/incident reference (`X-Plat5-Operator-Reason`). The record of who did what (and why) is the operator audit log, which `operator-audit` (also in this repo) keeps in the operator plane's Postgres.
 
-Plat5 never depends on the operator plane, and this repo imports no Plat5 code. It never calls Plat5's customer gateway, and optionally reads Plat5's control-plane feed (`GET /internal/gateway`) for automatic app service and route template discovery. Serves no UI; a console is a separate client.
+Plat5 never depends on the operator plane; this repo depends on `github.com/plat5dev/plat5/pkg/config/...` strictly for canonical wire contracts (`IDP_CONFIG_FILE`, `GET /internal/services`). It never calls Plat5's customer gateway, and optionally reads Plat5's control-plane catalog (`GET /internal/services`) plus service self-description manifests (`GET /internal/routes`) for automatic service and route discovery. Serves no UI; a console is a separate client.
 
 Contract: [`docs/`](docs/README.md). How to work here: [`AGENTS.md`](AGENTS.md). Run it: [`compose/`](compose/README.md).
 
@@ -43,10 +43,10 @@ Gateway API on `:5004` (`:5410` in dev compose), health and metrics on `:8004`. 
 Store and role tests need Postgres and skip without it. Each makes its own database and roles, then drops them.
 
 ```bash
-OPERATOR_AUDIT_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable go test ./...
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable go test ./...
 ```
 
-The URL must be a superuser.
+(`OPERATOR_AUDIT_TEST_DATABASE_URL` takes precedence over `TEST_DATABASE_URL` when set. The URL must be a superuser.)
 
 ## License
 

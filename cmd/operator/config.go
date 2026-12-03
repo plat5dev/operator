@@ -26,6 +26,7 @@ type config struct {
 	AuthorizerToken       string
 	IdentityURL           string
 	IdentityInternalURL   string
+	OperatorAuditURL      string
 	Plat5AuditURL         string
 	Plat5AuditInternalURL string
 	Issuers               []auth.IssuerConfig
@@ -34,7 +35,7 @@ type config struct {
 	UpstreamTimeout       time.Duration
 	// AuditURL is operator-audit's internal base URL. Empty when AUDIT_MODE=off.
 	AuditURL string
-	// Signer signs outgoing upstream requests when UPSTREAM_SIGNING_KEY is set.
+	// Signer signs outgoing upstream requests when OPERATOR_UPSTREAM_SIGNING_KEY is set.
 	Signer *gateway.Signer
 }
 
@@ -47,6 +48,7 @@ func (c config) overrides() routes.Overrides {
 		AuthorizerToken:       c.AuthorizerToken,
 		IdentityURL:           c.IdentityURL,
 		IdentityInternalURL:   c.IdentityInternalURL,
+		OperatorAuditURL:      c.OperatorAuditURL,
 		AuditInternalURL:      c.AuditURL,
 		Plat5AuditURL:         c.Plat5AuditURL,
 		Plat5AuditInternalURL: c.Plat5AuditInternalURL,
@@ -59,6 +61,8 @@ var singleIssuerEnvVars = []string{
 	"AUTH_ALLOWED_AUDIENCES",
 	"AUTH_OPERATOR_ID_CLAIM",
 	"AUTH_OPERATOR_EMAIL_CLAIM",
+	"AUTH_OPERATOR_TRUST_EMAIL_CLAIM",
+	"AUTH_OPERATOR_ALLOWED_TYP",
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -78,6 +82,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		AuthorizerToken:       strings.TrimSpace(getenv("AUTHORIZER_TOKEN")),
 		IdentityURL:           strings.TrimRight(get("IDENTITY_URL", ""), "/"),
 		IdentityInternalURL:   strings.TrimRight(get("IDENTITY_INTERNAL_URL", ""), "/"),
+		OperatorAuditURL:      strings.TrimRight(get("OPERATOR_AUDIT_URL", ""), "/"),
 		Plat5AuditURL:         strings.TrimRight(get("PLAT5_AUDIT_URL", ""), "/"),
 		Plat5AuditInternalURL: strings.TrimRight(get("PLAT5_AUDIT_INTERNAL_URL", ""), "/"),
 	}
@@ -107,16 +112,39 @@ func loadConfig(getenv func(string) string) (config, error) {
 		jwksURI := get("AUTH_JWKS_URI", "")
 		audiences := list(getenv("AUTH_ALLOWED_AUDIENCES"))
 		idClaim := get("AUTH_OPERATOR_ID_CLAIM", "sub")
-		emailClaim := get("AUTH_OPERATOR_EMAIL_CLAIM", "email")
+		rawEmailClaim := strings.TrimSpace(getenv("AUTH_OPERATOR_EMAIL_CLAIM"))
+		var emailClaim string
+		switch strings.ToLower(rawEmailClaim) {
+		case "":
+			emailClaim = "email"
+		case "off":
+			emailClaim = ""
+		default:
+			emailClaim = rawEmailClaim
+		}
+		var trustEmail bool
+		if rawTrust := strings.ToLower(strings.TrimSpace(getenv("AUTH_OPERATOR_TRUST_EMAIL_CLAIM"))); rawTrust != "" {
+			switch rawTrust {
+			case "true", "1":
+				trustEmail = true
+			case "false", "0":
+				trustEmail = false
+			default:
+				errs = append(errs, fmt.Errorf("AUTH_OPERATOR_TRUST_EMAIL_CLAIM=%q: want true or false", rawTrust))
+			}
+		}
+		allowedTyp := list(getenv("AUTH_OPERATOR_ALLOWED_TYP"))
 		if issuer == "" {
 			errs = append(errs, errors.New("AUTH_ISSUER (or IDP_CONFIG_FILE) is required"))
 		} else {
 			ic := auth.IssuerConfig{
-				Issuer:       issuer,
-				JWKSURI:      jwksURI,
-				Audiences:    audiences,
-				SubjectClaim: idClaim,
-				EmailClaim:   &emailClaim,
+				Issuer:          issuer,
+				JWKSURI:         jwksURI,
+				Audiences:       audiences,
+				SubjectClaim:    idClaim,
+				EmailClaim:      &emailClaim,
+				TrustEmailClaim: trustEmail,
+				AllowedTyp:      allowedTyp,
 			}
 			norm, err := auth.ValidateIssuerConfig(ic, "AUTH")
 			if err != nil {
@@ -127,15 +155,20 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 	}
 
-	if p, err := strconv.Atoi(c.Port); err != nil || p < 1 || p > 65535 {
+	pPub, errPub := strconv.Atoi(c.Port)
+	if errPub != nil || pPub < 1 || pPub > 65535 {
 		errs = append(errs, errors.New("PORT must be a port number"))
 	} else {
-		c.Port = strconv.Itoa(p)
+		c.Port = strconv.Itoa(pPub)
 	}
-	if p, err := strconv.Atoi(c.InternalPort); err != nil || p < 1 || p > 65535 {
+	pInt, errInt := strconv.Atoi(c.InternalPort)
+	if errInt != nil || pInt < 1 || pInt > 65535 {
 		errs = append(errs, errors.New("INTERNAL_PORT must be a port number"))
 	} else {
-		c.InternalPort = strconv.Itoa(p)
+		c.InternalPort = strconv.Itoa(pInt)
+	}
+	if errPub == nil && errInt == nil && pPub == pInt {
+		errs = append(errs, fmt.Errorf("PORT (%d) and INTERNAL_PORT (%d) must differ", pPub, pInt))
 	}
 
 	authzTimeout, err := time.ParseDuration(get("AUTHORIZER_TIMEOUT", routes.DefaultAuthzTimeout.String()))
@@ -168,6 +201,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 	for name, raw := range map[string]string{
 		"IDENTITY_URL":             c.IdentityURL,
 		"IDENTITY_INTERNAL_URL":    c.IdentityInternalURL,
+		"OPERATOR_AUDIT_URL":       c.OperatorAuditURL,
 		"PLAT5_AUDIT_URL":          c.Plat5AuditURL,
 		"PLAT5_AUDIT_INTERNAL_URL": c.Plat5AuditInternalURL,
 	} {
@@ -179,7 +213,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		}
 	}
 
-	// Contract 3: AUDIT_MODE (sync | off, default sync) replaces AUDIT_ENABLED.
+	// Contract 3: AUDIT_MODE (sync | off, default sync).
 	switch get("AUDIT_MODE", "sync") {
 	case "sync":
 		c.AuditURL = strings.TrimRight(get("AUDIT_URL", ""), "/")
@@ -193,8 +227,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, errors.New(`AUDIT_MODE must be "sync" or "off"`))
 	}
 
-	signingKey := get("UPSTREAM_SIGNING_KEY", "")
-	signingKID := get("UPSTREAM_SIGNING_KEY_ID", "")
+	// Plane-separated operator signing key (S-2).
+	signingKey := get("OPERATOR_UPSTREAM_SIGNING_KEY", "")
+	signingKID := get("OPERATOR_UPSTREAM_SIGNING_KEY_ID", "")
 	switch {
 	case signingKey != "":
 		s, err := gateway.NewSignerFromSeed(signingKey, signingKID)
@@ -204,9 +239,21 @@ func loadConfig(getenv func(string) string) (config, error) {
 			c.Signer = s
 		}
 	case signingKID != "":
-		errs = append(errs, errors.New("UPSTREAM_SIGNING_KEY_ID cannot be set without UPSTREAM_SIGNING_KEY"))
+		errs = append(errs, errors.New("OPERATOR_UPSTREAM_SIGNING_KEY_ID cannot be set without OPERATOR_UPSTREAM_SIGNING_KEY"))
 	}
 	return c, errors.Join(errs...)
+}
+
+func loadHealthcheckPort(getenv func(string) string) (int, error) {
+	raw := strings.TrimSpace(getenv("INTERNAL_PORT"))
+	if raw == "" {
+		raw = "8004"
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("INTERNAL_PORT %q must be a port number", raw)
+	}
+	return p, nil
 }
 
 func list(s string) []string {

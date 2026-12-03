@@ -21,6 +21,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/metrics"
@@ -312,13 +313,21 @@ type Writer struct {
 type queued struct {
 	requestID string
 	outcome   Outcome
+	spanCtx   trace.SpanContext
 }
 
 // New starts the outcome sender. Call Close on shutdown.
 func New(cfg Config) *Writer {
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	client := cfg.Client
 	if client == nil {
-		client = &http.Client{Transport: httpx.NewTransport(0)}
+		client = httpx.NoRedirectClient(httpx.NewTransport(0))
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = refuseRedirect
+		client = &cp
 	}
 	reg := cfg.Metrics
 	if reg == nil {
@@ -334,11 +343,11 @@ func New(cfg Config) *Writer {
 		cancel:  cancel,
 		done:    make(chan struct{}),
 		backoff: outcomeBackoff,
-		writes: reg.Counter("operator_audit_writes_total",
+		writes: reg.Counter("audit_writes_total",
 			"Audit writes to operator-audit, by write and result.", "write", "result"),
-		duration: reg.Histogram("operator_audit_intent_duration_seconds",
+		duration: reg.Histogram("audit_intent_duration_seconds",
 			"Time the client waited on the audit intent, by result.",
-			[]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5}, "result"),
+			[]float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5}, "result"),
 	}
 	for _, r := range []string{"ok", "failed"} {
 		w.writes.Add(0, "intent", r)
@@ -346,7 +355,7 @@ func New(cfg Config) *Writer {
 	for _, r := range []string{"ok", "failed", "dropped", "not_found"} {
 		w.writes.Add(0, "outcome", r)
 	}
-	reg.GaugeFunc("operator_audit_outcome_queue", "Audit outcomes waiting to be sent.",
+	reg.GaugeFunc("audit_queue_depth", "Queued background audit outcomes waiting to be sent to operator-audit.",
 		func() float64 { return float64(w.waiting.Load()) })
 	go w.run()
 	return w
@@ -394,22 +403,26 @@ func (w *Writer) WriteIntent(ctx context.Context, in *Intent) error {
 	return ErrIntentNotWritten
 }
 
-// SendOutcome queues the outcome. It never waits. A full queue drops it and the event
-// stays pending.
-func (w *Writer) SendOutcome(requestID string, out Outcome) {
+// SendOutcome queues the outcome, capturing the caller's span context for trace
+// correlation. It never waits. A full queue drops it and the event stays pending.
+func (w *Writer) SendOutcome(ctx context.Context, requestID string, out Outcome) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	if w.closed {
-		w.log.Warn("audit outcome after shutdown; event stays pending", "request_id", requestID)
+		w.log.WarnContext(ctx, "audit outcome after shutdown; event stays pending", "request_id", requestID)
 		w.writes.Inc("outcome", "dropped")
 		return
 	}
+	var spanCtx trace.SpanContext
+	if ctx != nil {
+		spanCtx = trace.SpanContextFromContext(ctx)
+	}
 	w.waiting.Add(1)
 	select {
-	case w.queue <- queued{requestID: requestID, outcome: out}:
+	case w.queue <- queued{requestID: requestID, outcome: out, spanCtx: spanCtx}:
 	default:
 		w.waiting.Add(-1)
-		w.log.Warn("audit outcome queue full; event stays pending", "request_id", requestID)
+		w.log.WarnContext(ctx, "audit outcome queue full; event stays pending", "request_id", requestID)
 		w.writes.Inc("outcome", "dropped")
 	}
 }
@@ -438,32 +451,54 @@ func (w *Writer) run() {
 	defer close(w.done)
 	slots := make(chan struct{}, outcomeInFlight)
 	var wg sync.WaitGroup
+	var droppedOnShutdown int64
 	for q := range w.queue {
-		slots <- struct{}{}
+		if w.ctx.Err() != nil {
+			// Shutdown timed out: short-circuit instead of spawning thousands of cancelled goroutines.
+			droppedOnShutdown++
+			w.waiting.Add(-1)
+			w.writes.Inc("outcome", "dropped")
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-w.ctx.Done():
+			droppedOnShutdown++
+			w.waiting.Add(-1)
+			w.writes.Inc("outcome", "dropped")
+			continue
+		}
 		wg.Add(1)
-		go func() {
+		go func(q queued) {
 			defer wg.Done()
 			w.writeOutcome(q)
 			w.waiting.Add(-1)
 			<-slots
-		}()
+		}(q)
 	}
 	wg.Wait()
+	if droppedOnShutdown > 0 {
+		w.log.Error("audit outcomes dropped after shutdown timeout; events stay pending", "count", droppedOnShutdown)
+	}
 	w.cancel()
 }
 
 // writeOutcome PATCHes until operator-audit takes it, says there is no intent, or the
 // backoff runs out. An outcome applies once, so a retry after a lost reply is harmless.
 func (w *Writer) writeOutcome(q queued) {
+	sendCtx := w.ctx
+	if q.spanCtx.IsValid() {
+		sendCtx = trace.ContextWithSpanContext(sendCtx, q.spanCtx)
+	}
 	body, err := json.Marshal(q.outcome)
 	if err != nil {
-		w.log.Error("audit outcome not encoded; event stays pending", "request_id", q.requestID, "err", err)
+		w.log.ErrorContext(sendCtx, "audit outcome not encoded; event stays pending", "request_id", q.requestID, "err", err)
 		w.writes.Inc("outcome", "failed")
 		return
 	}
 	waits := w.backoff
 	for {
-		status, err := w.send(w.ctx, http.MethodPatch, q.requestID, body, outcomeAttemptTimeout)
+		status, err := w.send(sendCtx, http.MethodPatch, q.requestID, body, outcomeAttemptTimeout)
 		switch {
 		case err == nil && status >= 200 && status < 300:
 			w.writes.Inc("outcome", "ok")
@@ -473,17 +508,17 @@ func (w *Writer) writeOutcome(q queued) {
 			w.writes.Inc("outcome", "not_found")
 			return
 		case err == nil && status >= 400 && status < 500:
-			w.log.Error("operator-audit refused the outcome; event stays pending", "request_id", q.requestID, "status", status)
+			w.log.ErrorContext(sendCtx, "operator-audit refused the outcome; event stays pending", "request_id", q.requestID, "status", status)
 			w.writes.Inc("outcome", "failed")
 			return
 		}
 		if w.ctx.Err() != nil {
-			w.log.Error("audit outcome not sent before shutdown; event stays pending", "request_id", q.requestID)
+			w.log.ErrorContext(sendCtx, "audit outcome not sent before shutdown; event stays pending", "request_id", q.requestID)
 			w.writes.Inc("outcome", "dropped")
 			return
 		}
 		if len(waits) == 0 {
-			w.log.Error("audit outcome not written; event stays pending", "request_id", q.requestID, "status", status, "err", err)
+			w.log.ErrorContext(sendCtx, "audit outcome not written; event stays pending", "request_id", q.requestID, "status", status, "err", err)
 			w.writes.Inc("outcome", "failed")
 			return
 		}

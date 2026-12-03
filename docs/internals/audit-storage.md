@@ -8,9 +8,9 @@ The log lives in the operator plane's own Postgres, never Plat5's. Other operato
 
 `audit_events` in schema `audit`, partitioned by month on `occurred_at`, unique on `(request_id, occurred_at)`. The chain is stored twice, as Plat5's audit does: `nodes` as sent, and `node_ids` (`text[]`) with a GIN index for reads by node. Indexes back the operator, member-acted-as, reason, and params filters. Check constraints keep `root_id` the chain's head, `route` or raw `path` (never both), `service` required whenever `route` is set (and optional when `path` is set, for unlisted paths on a known service). Partitions are kept from last month to two months ahead, checked at boot and hourly; an intent outside them creates its month.
 
-`finalized_seq` is assigned from sequence `export_seq` under a transaction-scoped advisory lock (`audit.export_seq`) when an event transitions from `pending` to its final outcome, guaranteeing strict commit-order visibility for `GET /internal/events` export readers.
+`finalized_seq` and `finalized_xid` (`pg_current_xact_id()`) are recorded in `audit.audit_export_index` when an event transitions from `pending` to its final outcome (or on single-write finalized `PUT`), giving `GET /internal/events` opaque commit-visibility cursors (`<timeline_id>:<xid8>:<seq>`). `audit.audit_export_state` tracks the retention pruning watermark (`pruned_through`, `pruned_xid`, `pruned_seq`).
 
-Append-only, except the one `pending` → final transition (which also sets `finalized_seq`). A trigger enforces it: an update may only move a pending event to its outcome, and a delete is refused. No API updates or deletes an event. Dropping expired whole monthly partitions via `operator-audit prune` runs under the schema `Owner` role and does not fire row delete triggers.
+Append-only, except the one `pending` → final transition (which also inserts the export index row). A trigger enforces it: an update may only move a pending event to its outcome, and a delete is refused. No API updates or deletes an event. Dropping expired whole monthly partitions via `operator-audit prune` runs under the schema `Owner` role, records the pruning watermark, prunes matching `audit_export_index` rows, detaches partitions `CONCURRENTLY`, and drops them without firing row delete triggers.
 
 ## Roles
 

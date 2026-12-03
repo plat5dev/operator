@@ -1,12 +1,14 @@
 // Command operator-audit stores the operator audit log and serves it back through the gateway.
 // Contract: docs/reference/api/operator-audit.md.
 //
-//	operator-audit migrate   as the schema owner: migrations, then the writer's grants
-//	operator-audit serve     as the writer: the internal write/export API and the read route
-//	operator-audit prune     as the schema owner: drop monthly partitions older than cutoff
+//	operator-audit migrate      as the schema owner: migrations, then the writer's grants
+//	operator-audit serve        as the writer: the internal write/export API and the read route
+//	operator-audit prune        as the schema owner: detach/drop monthly partitions older than cutoff
+//	operator-audit healthcheck  probe http://127.0.0.1:$INTERNAL_PORT/health/live
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -20,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,13 +38,14 @@ import (
 	"github.com/plat5dev/operator/internal/events"
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/metrics"
+	"github.com/plat5dev/operator/internal/signing"
 	"github.com/plat5dev/operator/internal/telemetry"
 )
 
 const (
 	// Partitions run months ahead, so this only has to happen well inside a month.
 	partitionInterval = time.Hour
-	staleInterval     = time.Minute
+	maxPublicBodySize = 64 << 10
 )
 
 func main() {
@@ -67,16 +71,32 @@ func run(cmd string, args []string, log *slog.Logger) error {
 	defer stop()
 
 	switch cmd {
-	case "migrate":
+	case "healthcheck":
 		if len(args) > 0 {
 			return fmt.Errorf("unexpected arguments: %v", args)
 		}
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
+		port, err := strconv.Atoi(cfg.InternalPort)
+		if err != nil {
+			return fmt.Errorf("invalid INTERNAL_PORT %q: %w", cfg.InternalPort, err)
+		}
+		return httpx.Healthcheck(port)
+
+	case "migrate":
+		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		strict := fs.Bool("strict", false, "fail if database schema is newer than this binary")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() > 0 {
+			return fmt.Errorf("unexpected arguments: %v", fs.Args())
+		}
+		pool, err := db.ConnectForMigration(ctx, cfg.DatabaseURL)
 		if err != nil {
 			return err
 		}
 		defer pool.Close()
-		if err := db.Migrate(ctx, pool, cfg.WriterRole); err != nil {
+		if err := db.MigrateWithOptions(ctx, pool, cfg.WriterRole, *strict, log); err != nil {
 			return err
 		}
 		log.Info("migrated", "version", db.LatestVersion(), "writer_role", cfg.WriterRole)
@@ -98,7 +118,7 @@ func run(cmd string, args []string, log *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		pool, err := db.Connect(ctx, cfg.DatabaseURL)
+		pool, err := db.ConnectForMigration(ctx, cfg.DatabaseURL)
 		if err != nil {
 			return err
 		}
@@ -128,90 +148,148 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	if err := db.CheckWriter(ctx, pool); err != nil {
 		return err
 	}
-	store := events.NewStore(pool)
-	if err := store.EnsureAround(ctx, time.Now()); err != nil {
-		return err
-	}
 
 	reg := metrics.NewRegistry()
 	reg.RegisterProcessCollectors()
+	db.RegisterPoolMetrics(reg, pool, "operator-audit")
+
 	telem, err := telemetry.Init(ctx, "operator-audit", reg.Gatherer())
 	if err != nil {
 		return err
 	}
 	log = telem.Logger()
+
+	store := events.NewStoreWithMetrics(pool, reg)
+	if err := store.EnsureAround(ctx, time.Now()); err != nil {
+		return err
+	}
+
 	httpRequests := reg.Counter("http_requests_total",
 		"Total HTTP requests served by operator-audit.", "method", "route", "status")
 	httpDuration := reg.Histogram("http_request_duration_seconds",
 		"HTTP request latency on operator-audit.", metrics.HTTPBuckets, "method", "route")
-	stale := reg.Gauge("operator_audit_stale_pending",
-		"Events from the last 24 hours still pending after 10 minutes. Checked every minute.")
+	partMaintErrors := reg.Counter("audit_partition_maintenance_errors_total",
+		"Total background partition maintenance errors.")
+
+	handler := events.NewHandlerWithMetrics(store, reg, log)
+
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		store.MaintainPartitions(ctx, partitionInterval, func(err error) {
 			if ctx.Err() == nil {
+				partMaintErrors.Inc()
 				log.Error("audit partition maintenance failed", "err", err)
 			}
 		})
 	}()
 	go func() {
 		defer wg.Done()
-		countStale(ctx, store, stale, log)
+		store.RunPendingSweeper(ctx, cfg.PendingTimeout, log)
 	}()
-
-	handler := events.NewHandler(store, log)
-	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		handler.Head().Follow(ctx, store.ExportHead, events.PollInterval, log)
 	}()
+
+	var verifier *signing.Verifier
+	if len(cfg.OperatorSigningKeys) > 0 {
+		verifier = signing.NewVerifier(signing.VerifierConfig{
+			OperatorKeys:      cfg.OperatorSigningKeys,
+			RequireBodyDigest: true,
+		})
+	}
+
 	public := http.NewServeMux()
 	handler.MountPublic(public)
 	public.HandleFunc("/", apierr.NotFound)
 
+	var publicHandler http.Handler = public
+	if verifier != nil && verifier.Enabled() {
+		publicHandler = withUpstreamSignature(publicHandler, verifier, log)
+	}
+
+	var draining atomic.Bool
 	internal := http.NewServeMux()
 	internal.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteStatus(w, http.StatusOK, "healthy")
 	})
 	internal.HandleFunc("GET /health/ready", func(w http.ResponseWriter, r *http.Request) {
+		isDraining := draining.Load()
 		ping, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := store.Ping(ping); err != nil {
-			httpx.WriteStatus(w, http.StatusServiceUnavailable, "unhealthy")
+		pgReady := store.Ping(ping) == nil
+		checks := map[string]any{
+			"postgres_ready": pgReady,
+			"draining":       isDraining,
+		}
+		if isDraining || !pgReady {
+			httpx.WriteHealth(w, http.StatusServiceUnavailable, "unhealthy", checks)
 			return
 		}
-		httpx.WriteStatus(w, http.StatusOK, "healthy")
+		httpx.WriteHealth(w, http.StatusOK, "healthy", checks)
 	})
 	internal.Handle("GET /metrics", reg)
 	handler.MountInternal(internal)
 	internal.HandleFunc("/", apierr.NotFound)
 
 	servers := []*http.Server{
-		{Addr: net.JoinHostPort("", cfg.Port), Handler: withRequest(public, log, httpRequests, httpDuration), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second},
-		{Addr: net.JoinHostPort("", cfg.InternalPort), Handler: withRequest(internal, log, httpRequests, httpDuration), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second},
+		{
+			Addr:              net.JoinHostPort("", cfg.Port),
+			Handler:           withRequest(publicHandler, log, httpRequests, httpDuration),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		},
+		{
+			Addr:              net.JoinHostPort("", cfg.InternalPort),
+			Handler:           withRequest(internal, log, httpRequests, httpDuration),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      60 * time.Second, // GET /internal/events long-polls up to 25s
+			IdleTimeout:       60 * time.Second,
+		},
 	}
-	log.Info("starting", "port", cfg.Port, "internal_port", cfg.InternalPort, "version", db.LatestVersion())
+	log.Info("starting",
+		"port", cfg.Port,
+		"internal_port", cfg.InternalPort,
+		"version", db.LatestVersion(),
+		"pending_timeout", cfg.PendingTimeout.String(),
+		"upstream_signature_verification", verifier != nil && verifier.Enabled(),
+	)
 
 	errc := make(chan error, len(servers))
 	for _, srv := range servers {
-		go func() {
-			if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		go func(s *http.Server) {
+			if err := s.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 				errc <- err
 			}
-		}()
+		}(srv)
 	}
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
 	}
+
+	// Graceful shutdown: flip readiness to 503, release long-pollers, shut down
+	// both HTTP servers concurrently, stop background tasks, then flush telemetry.
+	draining.Store(true)
+	handler.Close()
 	stop()
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var sdWG sync.WaitGroup
 	for _, srv := range servers {
-		_ = srv.Shutdown(shutdown)
+		sdWG.Add(1)
+		go func(s *http.Server) {
+			defer sdWG.Done()
+			_ = s.Shutdown(shutdownCtx)
+		}(srv)
 	}
+	sdWG.Wait()
 	wg.Wait()
 	if telemErr := telem.Shutdown(context.Background()); telemErr != nil {
 		log.Error("telemetry shutdown", "err", telemErr)
@@ -219,29 +297,37 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	return err
 }
 
-// countStale sets the stale pending gauge now and every minute.
-func countStale(ctx context.Context, store *events.Store, g *metrics.Gauge, log *slog.Logger) {
-	t := time.NewTicker(staleInterval)
-	defer t.Stop()
-	for {
-		n, err := store.StalePending(ctx, time.Now())
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Error("counting stale pending audit events failed", "err", err)
+// withUpstreamSignature enforces X-Plat5-Signature v2 verification (plane=operator)
+// on public :5005 routes when OPERATOR_SIGNING_PUBLIC_KEYS is configured (S-2).
+func withUpstreamSignature(next http.Handler, verifier *signing.Verifier, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body []byte
+		if r.Body != nil && r.Body != http.NoBody {
+			var err error
+			body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxPublicBodySize))
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					apierr.PayloadTooLarge(w, r, maxPublicBodySize)
+					return
+				}
+				apierr.InvalidRequest(w, r)
+				return
 			}
-		} else {
-			g.Set(float64(n))
+			r.Body = io.NopCloser(bytes.NewReader(body))
 		}
-		select {
-		case <-ctx.Done():
+		if _, err := verifier.VerifyHTTP(r, body); err != nil {
+			log.WarnContext(r.Context(), "rejected unsigned or invalidly signed operator request",
+				"request_id", apierr.RequestID(r.Context()), "err", err)
+			apierr.Unauthorized(w, r, "invalid")
 			return
-		case <-t.C:
 		}
-	}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // withRequest carries the gateway's request id, traces/records HTTP RED metrics, and logs one line
-// per request, health, metrics, and normal long-poll export reads aside.
+// per request (health, metrics, and normal long-poll export reads aside).
 func withRequest(next http.Handler, log *slog.Logger, httpRequests *metrics.Counter, httpDuration *metrics.Histogram) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -249,6 +335,10 @@ func withRequest(next http.Handler, log *slog.Logger, httpRequests *metrics.Coun
 		if !httpx.ValidRequestID(id) {
 			id = httpx.NewRequestID()
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
 		isQuietPath := r.URL.Path == "/health/live" || r.URL.Path == "/health/ready" || r.URL.Path == "/metrics" ||
 			(r.Method == http.MethodGet && r.URL.Path == "/internal/events")
 		var span trace.Span
@@ -303,6 +393,9 @@ func withRequest(next http.Handler, log *slog.Logger, httpRequests *metrics.Coun
 					span.SetStatus(codes.Error, http.StatusText(rec.Status))
 				}
 				span.End()
+			}
+			// Always record HTTP RED metrics (including GET /internal/events and quiet-path 5xx).
+			if r.URL.Path != "/health/live" && r.URL.Path != "/health/ready" && r.URL.Path != "/metrics" || rec.Status >= 500 {
 				method := httpx.NormalizeMethod(r.Method)
 				if httpRequests != nil {
 					httpRequests.Inc(method, metricRoute, strconv.Itoa(rec.Status))

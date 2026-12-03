@@ -112,7 +112,7 @@ func TestIntentWire(t *testing.T) {
 	if v, ok := actor["email"]; !ok || v != nil {
 		t.Fatalf("email = %v", v)
 	}
-	if got := scrape(reg); !strings.Contains(got, `operator_audit_writes_total{result="ok",write="intent"} 1`) {
+	if got := scrape(reg); !strings.Contains(got, `audit_writes_total{result="ok",write="intent"} 1`) {
 		t.Fatal(got)
 	}
 }
@@ -203,7 +203,7 @@ func TestCloseSendsWhatIsQueued(t *testing.T) {
 	f := newFake(t, 204)
 	w, _ := writer(t, f.srv.URL)
 	for range 5 {
-		w.SendOutcome("req1", OutcomeFor(&State{}, 503, 0))
+		w.SendOutcome(context.Background(), "req1", OutcomeFor(&State{}, 503, 0))
 	}
 	if err := w.Close(context.Background()); err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ func TestCloseSendsWhatIsQueued(t *testing.T) {
 	if f.hits.Load() != 5 {
 		t.Fatalf("hits = %d", f.hits.Load())
 	}
-	w.SendOutcome("req2", OutcomeFor(&State{}, 503, 0))
+	w.SendOutcome(context.Background(), "req2", OutcomeFor(&State{}, 503, 0))
 	if w.writes.Value("outcome", "dropped") != 1 {
 		t.Fatal("an outcome after close must be dropped")
 	}
@@ -220,7 +220,7 @@ func TestCloseSendsWhatIsQueued(t *testing.T) {
 func TestCloseGivesUpAtTheDeadline(t *testing.T) {
 	f := newFake(t, 503)
 	w, _ := writer(t, f.srv.URL)
-	w.SendOutcome("req1", OutcomeFor(&State{}, 503, 0))
+	w.SendOutcome(context.Background(), "req1", OutcomeFor(&State{}, 503, 0))
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()

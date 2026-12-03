@@ -2,7 +2,6 @@ package routes
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,8 +13,20 @@ import (
 	"strings"
 	"time"
 
+	plat5cfg "github.com/plat5dev/plat5/pkg/config"
+
 	"github.com/plat5dev/operator/internal/httpx"
+	"github.com/plat5dev/operator/internal/metrics"
 )
+
+const maxServicesFeedBytes = 8 << 20
+
+// SupportedControlPlaneFeatures lists the control-plane snapshot enforcement features
+// this operator build understands (B-1). Unknown features in required_features cause
+// the snapshot to be deterministically refused.
+var SupportedControlPlaneFeatures = []string{
+	plat5cfg.FeatureAuthorizerRequireRoles,
+}
 
 // ControlPlaneSnapshot is the latest structured service catalog pulled from
 // Plat5 control plane's GET /internal/services feed (Contract 6).
@@ -26,10 +37,11 @@ type ControlPlaneSnapshot struct {
 
 // DiscoveredService is one service from Plat5 control plane.
 type DiscoveredService struct {
-	Target  *url.URL
-	Timeout time.Duration
-	Builtin bool
-	Routes  []*Route
+	Target         *url.URL
+	ConnectTimeout time.Duration
+	Timeout        time.Duration
+	Builtin        bool
+	Routes         []*Route
 }
 
 // ControlPlanePoller long-polls GET {url}/internal/services and pushes snapshots into onSnapshot.
@@ -38,18 +50,46 @@ type ControlPlanePoller struct {
 	client     *http.Client
 	log        *slog.Logger
 	onSnapshot func(*ControlPlaneSnapshot)
+
+	revision *metrics.Gauge
+	refused  *metrics.Counter
 }
 
 func NewControlPlanePoller(baseURL string, client *http.Client, log *slog.Logger, onSnapshot func(*ControlPlaneSnapshot)) *ControlPlanePoller {
+	return NewControlPlanePollerWithMetrics(baseURL, client, nil, log, onSnapshot)
+}
+
+func NewControlPlanePollerWithMetrics(baseURL string, client *http.Client, reg *metrics.Registry, log *slog.Logger, onSnapshot func(*ControlPlaneSnapshot)) *ControlPlanePoller {
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	if client == nil {
 		// Long poll waits up to 25s on the server; allow 35s client timeout.
-		client = &http.Client{Transport: httpx.NewTransport(0), Timeout: 35 * time.Second}
+		client = &http.Client{
+			Transport:     httpx.NewTransport(0),
+			Timeout:       35 * time.Second,
+			CheckRedirect: refuseRedirect,
+		}
+	} else if client.CheckRedirect == nil {
+		cp := *client
+		cp.CheckRedirect = refuseRedirect
+		client = &cp
+	}
+	var revGauge *metrics.Gauge
+	var refCounter *metrics.Counter
+	if reg != nil {
+		revGauge = reg.Gauge("operator_config_revision",
+			"Control-plane revision served by this operator gateway replica.")
+		refCounter = reg.Counter("operator_config_refused_total",
+			"Control-plane service catalog snapshots refused by this operator replica.")
 	}
 	return &ControlPlanePoller{
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		client:     client,
 		log:        log,
 		onSnapshot: onSnapshot,
+		revision:   revGauge,
+		refused:    refCounter,
 	}
 }
 
@@ -88,6 +128,9 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if p.revision != nil {
+				p.revision.Set(float64(snap.Revision))
+			}
 			p.onSnapshot(snap)
 			p.log.Info("control-plane services snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
 		}
@@ -117,92 +160,120 @@ func (p *ControlPlanePoller) pollOnce(ctx context.Context, after int64) (*Contro
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 		return nil, res.StatusCode, fmt.Errorf("status %d", res.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxServicesFeedBytes+1))
 	if err != nil {
 		return nil, res.StatusCode, err
 	}
-	snap, err := ParseServicesFeed(raw)
+	if len(raw) > maxServicesFeedBytes {
+		if p.refused != nil {
+			p.refused.Inc()
+		}
+		return nil, res.StatusCode, fmt.Errorf("services feed exceeds %d bytes", maxServicesFeedBytes)
+	}
+	snap, err := ParseServicesFeedWithLogger(raw, p.log)
 	if err != nil {
+		if p.refused != nil {
+			p.refused.Inc()
+		}
 		return nil, res.StatusCode, err
 	}
 	return snap, res.StatusCode, nil
 }
 
-type servicesFeed struct {
-	Revision int64                           `json:"revision"`
-	Services map[string]*servicesFeedService `json:"services"`
-}
-
-type servicesFeedService struct {
-	URL      string               `json:"url"`
-	Timeouts *servicesFeedTimeout `json:"timeouts"`
-	Builtin  bool                 `json:"builtin"`
-	Routes   []servicesFeedRoute  `json:"routes"`
-}
-
-type servicesFeedTimeout struct {
-	Response string `json:"response"`
-}
-
-type servicesFeedRoute struct {
-	Method      string          `json:"method"`
-	Upstream    string          `json:"upstream"`
-	Scope       string          `json:"scope"`
-	NodeParam   string          `json:"node_param"`
-	Permissions json.RawMessage `json:"permissions"`
-}
-
 var dottedIDRe = regexp.MustCompile(`^\{([a-z][a-z0-9_]*)\.id\}$`)
 
 // ParseServicesFeed decodes a Plat5 control-plane GET /internal/services JSON body
-// into a ControlPlaneSnapshot (Contract 6).
+// into a ControlPlaneSnapshot using the canonical plat5/pkg/config contract parser.
 func ParseServicesFeed(raw []byte) (*ControlPlaneSnapshot, error) {
-	var feed servicesFeed
-	if err := json.Unmarshal(raw, &feed); err != nil {
+	return ParseServicesFeedWithLogger(raw, nil)
+}
+
+// ParseServicesFeedWithLogger decodes a GET /internal/services body, enforces
+// required_features (B-1), parses timeouts.connect and timeouts.read, sorts routes
+// by literal-before-param specificity, and logs warnings for any skipped routes.
+func ParseServicesFeedWithLogger(raw []byte, log *slog.Logger) (*ControlPlaneSnapshot, error) {
+	feed, err := plat5cfg.ParseServicesFeed(raw)
+	if err != nil {
 		return nil, fmt.Errorf("parse services feed: %w", err)
 	}
+	if missing := plat5cfg.CheckRequiredFeatures(feed.RequiredFeatures, SupportedControlPlaneFeatures); len(missing) > 0 {
+		return nil, fmt.Errorf("services feed revision %d requires unsupported features: %s",
+			feed.Revision, strings.Join(missing, ", "))
+	}
+
 	snap := &ControlPlaneSnapshot{
 		Revision: feed.Revision,
 		Services: make(map[string]*DiscoveredService, len(feed.Services)),
 	}
-	for name, svc := range feed.Services {
-		if svc == nil || !nameRe.MatchString(name) {
+
+	serviceNames := make([]string, 0, len(feed.Services))
+	for name := range feed.Services {
+		serviceNames = append(serviceNames, name)
+	}
+	sort.Strings(serviceNames)
+
+	for _, name := range serviceNames {
+		svc := feed.Services[name]
+		if !nameRe.MatchString(name) {
+			if log != nil {
+				log.Warn("skipping control-plane service with invalid name", "service", name)
+			}
 			continue
 		}
 		target, err := parseURL(svc.URL)
 		if err != nil {
+			if log != nil {
+				log.Warn("skipping control-plane service with invalid url", "service", name, "url", svc.URL, "err", err)
+			}
 			continue
 		}
-		var timeout time.Duration
-		if svc.Timeouts != nil && svc.Timeouts.Response != "" {
-			if d, err := time.ParseDuration(svc.Timeouts.Response); err == nil && d > 0 {
-				timeout = d
+		var connectTimeout, readTimeout time.Duration
+		if svc.Timeouts.Connect != "" {
+			if secs, ok := plat5cfg.ParseDurationSecs(svc.Timeouts.Connect); ok && secs > 0 {
+				connectTimeout = time.Duration(secs) * time.Second
+			} else if d, err := time.ParseDuration(svc.Timeouts.Connect); err == nil && d > 0 {
+				connectTimeout = d
+			} else if log != nil {
+				log.Warn("ignoring invalid control-plane connect timeout", "service", name, "connect", svc.Timeouts.Connect)
 			}
 		}
-		ds := &DiscoveredService{Target: target, Timeout: timeout, Builtin: svc.Builtin}
+		if svc.Timeouts.Read != "" {
+			if secs, ok := plat5cfg.ParseDurationSecs(svc.Timeouts.Read); ok && secs > 0 {
+				readTimeout = time.Duration(secs) * time.Second
+			} else if d, err := time.ParseDuration(svc.Timeouts.Read); err == nil && d > 0 {
+				readTimeout = d
+			} else if log != nil {
+				log.Warn("ignoring invalid control-plane read timeout", "service", name, "read", svc.Timeouts.Read)
+			}
+		}
+
+		ds := &DiscoveredService{
+			Target:         target,
+			ConnectTimeout: connectTimeout,
+			Timeout:        readTimeout,
+			Builtin:        svc.Builtin,
+		}
 		type key struct {
 			method string
-			path   string
+			mask   string
 		}
 		byKey := map[key]*Route{}
 		var keys []key
 		for _, sr := range svc.Routes {
 			if !allowed[sr.Method] {
+				if log != nil {
+					log.Warn("skipping control-plane route with unsupported method", "service", name, "method", sr.Method, "upstream", sr.Upstream)
+				}
 				continue
 			}
 			tpl, nodeParam, ok := normalizeServiceRoute(sr.Upstream, sr.NodeParam, sr.Scope)
 			if !ok {
-				continue
-			}
-			perms := parsePermissions(sr.Permissions)
-			k := key{method: sr.Method, path: tpl}
-			if existing, exists := byKey[k]; exists {
-				if existing.Node == "" && nodeParam != "" {
-					existing.Node = nodeParam
+				if log != nil {
+					log.Warn("skipping control-plane route with invalid upstream template", "service", name, "method", sr.Method, "upstream", sr.Upstream)
 				}
-				existing.Permissions = mergeStrings(existing.Permissions, perms)
 				continue
 			}
+			perms := extractCatalogPermissions(sr.Permissions)
 			r := &Route{
 				Path:        tpl,
 				Methods:     []string{sr.Method},
@@ -210,6 +281,14 @@ func ParseServicesFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 				Permissions: perms,
 			}
 			if err := r.compile(); err != nil {
+				if log != nil {
+					log.Warn("skipping control-plane route that failed compile", "service", name, "method", sr.Method, "path", tpl, "err", err)
+				}
+				continue
+			}
+			k := key{method: sr.Method, mask: routeStructuralMask(r)}
+			if existing, exists := byKey[k]; exists {
+				mergeCatalogRoute(existing, r)
 				continue
 			}
 			byKey[k] = r
@@ -217,6 +296,9 @@ func ParseServicesFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 		}
 		for _, k := range keys {
 			ds.Routes = append(ds.Routes, byKey[k])
+		}
+		if err := validateAndSortRoutes(ds.Routes); err != nil {
+			return nil, fmt.Errorf("services feed service %q: %w", name, err)
 		}
 		snap.Services[name] = ds
 	}
@@ -255,20 +337,72 @@ func normalizeServiceRoute(upstream, rawNodeParam, scope string) (template strin
 	return "/" + strings.Join(out, "/"), nodeParam, true
 }
 
-func parsePermissions(raw json.RawMessage) []string {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
+func routeStructuralMask(r *Route) string {
+	var b strings.Builder
+	for _, seg := range r.segments {
+		b.WriteByte('/')
+		if seg.param != "" {
+			b.WriteString("{}")
+		} else {
+			b.WriteString(seg.literal)
+		}
+	}
+	return b.String()
+}
+
+// mergeCatalogRoute folds two control-plane routes that map to the exact same
+// upstream path shape (for example, /nodes/{organization_id}/audit-events and
+// /nodes/{project_id}/audit-events on a multi-kind hierarchy) into a single
+// canonical route template, unifying differing node parameter names to "node_id".
+func mergeCatalogRoute(dst, src *Route) {
+	dst.Permissions = mergeStrings(dst.Permissions, src.Permissions)
+	changed := false
+	for i := range dst.segments {
+		if dst.segments[i].param == "" || src.segments[i].param == "" {
+			continue
+		}
+		if dst.segments[i].param == src.segments[i].param {
+			if dst.Node == "" && src.Node == src.segments[i].param {
+				dst.Node = dst.segments[i].param
+			}
+			continue
+		}
+		if dst.Node == dst.segments[i].param || src.Node == src.segments[i].param {
+			targetName := "node_id"
+			for j, other := range dst.segments {
+				if j != i && other.param == targetName {
+					targetName = dst.segments[i].param
+					break
+				}
+			}
+			dst.segments[i].param = targetName
+			dst.Node = targetName
+			changed = true
+		}
+	}
+	if changed {
+		var b strings.Builder
+		for _, seg := range dst.segments {
+			b.WriteByte('/')
+			if seg.param != "" {
+				b.WriteByte('{')
+				b.WriteString(seg.param)
+				b.WriteByte('}')
+			} else {
+				b.WriteString(seg.literal)
+			}
+		}
+		dst.Path = b.String()
+	}
+}
+
+func extractCatalogPermissions(req *plat5cfg.Required) []string {
+	if req == nil || req.AnyMember || len(req.Permissions) == 0 {
 		return nil
 	}
-	var list []string
-	if err := json.Unmarshal([]byte(trimmed), &list); err == nil {
-		return list
-	}
-	var single string
-	if err := json.Unmarshal([]byte(trimmed), &single); err == nil && single != "" && single != "any_member" {
-		return []string{single}
-	}
-	return nil
+	cp := make([]string, len(req.Permissions))
+	copy(cp, req.Permissions)
+	return cp
 }
 
 func mergeStrings(a, b []string) []string {

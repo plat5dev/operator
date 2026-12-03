@@ -14,12 +14,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
-
-	"github.com/plat5dev/operator/internal/audit"
 )
 
 const (
@@ -27,6 +24,7 @@ const (
 	AuthorizerModeDisabled = "disabled"
 	DefaultAuthzTimeout    = 2 * time.Second
 	maxPolicyClaims        = 32
+	maxConfigFileBytes     = 1 << 20 // 1 MiB
 )
 
 // Overrides supplies deployment/env wiring layered onto portable operator.yml (Contract 3).
@@ -38,6 +36,7 @@ type Overrides struct {
 	AuthorizerToken       string
 	IdentityURL           string
 	IdentityInternalURL   string
+	OperatorAuditURL      string
 	AuditInternalURL      string
 	Plat5AuditURL         string
 	Plat5AuditInternalURL string
@@ -60,41 +59,22 @@ type AuthorizerConfig struct {
 	Token   string
 }
 
-// Service is one explicit service entry in operator.yml.
+// Service is one explicit service entry in operator.yml or synthesized from core-service env overrides.
 type Service struct {
 	Name                string
 	Target              *url.URL
 	InternalURL         *url.URL
+	ConnectTimeout      time.Duration
 	Timeout             time.Duration
 	AllowUnlistedRoutes bool
 	Routes              []*Route
 }
 
-// Route is a single compiled route template (for route matching, normalization, and node extraction).
-type Route struct {
-	Path        string   `yaml:"path"`
-	Methods     []string `yaml:"methods"`
-	Node        string   `yaml:"node"`
-	Permissions []string `yaml:"-"`
-
-	segments   []segment
-	paramCount int
-	verbs      map[string]bool
-}
-
-type segment struct {
-	literal string
-	param   string
-}
-
 var (
-	// Unified service_name (Level 3.2): ^[a-z][a-z0-9-]{0,63}$
-	nameRe   = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
-	paramRe  = regexp.MustCompile(`^\{([a-z][a-z0-9_]*)\}$`)
-	dottedRe = regexp.MustCompile(`^\{[^{}]*\.[^{}]*\}$`)
-	// Unified permissive claim key regex (Level 3.1): supports Auth0 URI claims & Cognito keys.
+	// Unified service_name: ^[a-z][a-z0-9-]{0,63}$
+	nameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+	// Unified permissive claim key regex: supports Auth0 URI claims & Cognito keys.
 	claimRe = regexp.MustCompile(`^[\x21-\x7e]{1,256}$`)
-	allowed = map[string]bool{"GET": true, "HEAD": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 )
 
 type rawFile struct {
@@ -115,10 +95,19 @@ type rawAuthorizer struct {
 	Mode string `yaml:"mode"`
 }
 
+// Load reads path (bounded to 1 MiB) and parses it with overrides.
 func Load(path string, ov Overrides) (*Config, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigFileBytes {
+		return nil, fmt.Errorf("%s: exceeds maximum size of %d bytes", path, maxConfigFileBytes)
 	}
 	cfg, err := Parse(data, ov)
 	if err != nil {
@@ -127,12 +116,20 @@ func Load(path string, ov Overrides) (*Config, error) {
 	return cfg, nil
 }
 
+// Parse decodes a single-document YAML operator.yml and applies deployment overrides.
 func Parse(data []byte, ov Overrides) (*Config, error) {
 	var file rawFile
 	if len(bytes.TrimSpace(data)) > 0 {
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
 		if err := dec.Decode(&file); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		// Reject multi-document YAML (--- ... ---) which could silently drop trailing sections.
+		var extra any
+		if err := dec.Decode(&extra); err == nil {
+			return nil, errors.New("multi-document YAML is not supported")
+		} else if !errors.Is(err, io.EOF) {
 			return nil, err
 		}
 	}
@@ -251,24 +248,20 @@ func Parse(data []byte, ov Overrides) (*Config, error) {
 			}
 			svc.Routes = append(svc.Routes, r)
 		}
-		for i, a := range svc.Routes {
-			for _, b := range svc.Routes[i+1:] {
-				if overlaps(a, b) {
-					return nil, fmt.Errorf("services.%s: routes %s and %s can match the same request", name, a.Path, b.Path)
-				}
-			}
+		if err := validateAndSortRoutes(svc.Routes); err != nil {
+			return nil, fmt.Errorf("services.%s: %w", name, err)
 		}
 		cfg.Services[name] = svc
 	}
 
-	// Apply environment URL overrides for core services so operator.yml can stay portable.
+	// Apply environment URL overrides for core services so operator.yml stays portable (D-2).
 	if err := applyEnvServiceURL(cfg, "identity", ov.IdentityURL, ov.IdentityInternalURL); err != nil {
 		return nil, err
 	}
 	if err := applyEnvServiceURL(cfg, "audit", ov.Plat5AuditURL, ov.Plat5AuditInternalURL); err != nil {
 		return nil, err
 	}
-	if err := applyEnvServiceURL(cfg, "operator-audit", "", ov.AuditInternalURL); err != nil {
+	if err := applyEnvServiceURL(cfg, "operator-audit", ov.OperatorAuditURL, ov.AuditInternalURL); err != nil {
 		return nil, err
 	}
 
@@ -349,309 +342,4 @@ func parseBaseURL(raw string) (*url.URL, error) {
 		return nil, errors.New("must be an http or https URL with no query or credentials")
 	}
 	return u, nil
-}
-
-func (r *Route) compile() error {
-	if !strings.HasPrefix(r.Path, "/") || r.Path == "/" {
-		return errors.New("path must start with / and have a segment")
-	}
-	if len(r.Path) > audit.MaxRouteLen {
-		return fmt.Errorf("path exceeds %d bytes", audit.MaxRouteLen)
-	}
-	seen := map[string]bool{}
-	for _, s := range strings.Split(r.Path[1:], "/") {
-		if dottedRe.MatchString(s) {
-			return fmt.Errorf("parameter %s has a dot: params are bare", s)
-		}
-		if m := paramRe.FindStringSubmatch(s); m != nil {
-			if len(m[1]) > audit.MaxParamNameLen {
-				return fmt.Errorf("parameter %s exceeds %d bytes", m[1], audit.MaxParamNameLen)
-			}
-			if seen[m[1]] {
-				return fmt.Errorf("parameter %s repeated", m[1])
-			}
-			seen[m[1]] = true
-			r.paramCount++
-			if r.paramCount > audit.MaxParams {
-				return fmt.Errorf("more than %d path parameters", audit.MaxParams)
-			}
-			r.segments = append(r.segments, segment{param: m[1]})
-			continue
-		}
-		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "{}%\\") {
-			return fmt.Errorf("bad segment %q", s)
-		}
-		r.segments = append(r.segments, segment{literal: s})
-	}
-
-	if r.Node != "" && !seen[r.Node] {
-		return fmt.Errorf("node %q is not a path parameter", r.Node)
-	}
-
-	if len(r.Methods) == 0 {
-		return errors.New("methods: missing")
-	}
-	r.verbs = map[string]bool{}
-	for _, verb := range r.Methods {
-		if !allowed[verb] {
-			return fmt.Errorf("method %q not allowed", verb)
-		}
-		if r.verbs[verb] {
-			return fmt.Errorf("method %s repeated", verb)
-		}
-		r.verbs[verb] = true
-	}
-	return nil
-}
-
-func overlaps(a, b *Route) bool {
-	if len(a.segments) != len(b.segments) {
-		return false
-	}
-	shared := false
-	for m := range a.verbs {
-		if b.verbs[m] {
-			shared = true
-			break
-		}
-	}
-	if !shared {
-		return false
-	}
-	for i, s := range a.segments {
-		t := b.segments[i]
-		if s.param == "" && t.param == "" && s.literal != t.literal {
-			return false
-		}
-	}
-	return true
-}
-
-func (r *Route) match(method string, segs []string) (map[string]string, bool) {
-	if len(r.segments) != len(segs) || !r.verbs[method] {
-		return nil, false
-	}
-	for i, s := range r.segments {
-		if s.param == "" && s.literal != segs[i] {
-			return nil, false
-		}
-	}
-	params := make(map[string]string, r.paramCount)
-	for i, s := range r.segments {
-		if s.param != "" {
-			params[s.param] = segs[i]
-		}
-	}
-	return params, true
-}
-
-// Resolution is the resolved target and matched route metadata for a
-// /services/{service}/{upstream_path...} request.
-type Resolution struct {
-	Service      string
-	Target       *url.URL
-	Timeout      time.Duration
-	UpstreamPath string
-	// Route is the matched template (e.g. "/projects/{project_id}/tasks"), or "" for an unlisted path.
-	Route string
-	// Unlisted is true when no route template matched and the service did not opt into allow_unlisted_routes.
-	// The gateway answers 404 Not Found (default-closed) while still recording the service in the rejected audit event.
-	Unlisted    bool
-	Params      map[string]string
-	NodeID      string
-	Permissions []string
-}
-
-// Registry merges explicit operator.yml services, service self-description manifests
-// (GET /internal/routes), and control-plane service discovery (GET /internal/services).
-// Safe for concurrent reads and atomic updates.
-type Registry struct {
-	mu        sync.RWMutex
-	cfg       *Config
-	snap      *ControlPlaneSnapshot
-	manifests map[string][]*Route
-}
-
-func NewRegistry(cfg *Config) *Registry {
-	return &Registry{
-		cfg:       cfg,
-		manifests: map[string][]*Route{},
-	}
-}
-
-func (r *Registry) SetConfig(cfg *Config) {
-	r.mu.Lock()
-	r.cfg = cfg
-	r.mu.Unlock()
-}
-
-func (r *Registry) SetControlPlane(snap *ControlPlaneSnapshot) {
-	r.mu.Lock()
-	r.snap = snap
-	r.mu.Unlock()
-}
-
-// ControlPlaneReady reports whether at least one control-plane snapshot has been received.
-func (r *Registry) ControlPlaneReady() bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.snap != nil
-}
-
-// SetServiceManifest atomically replaces the discovered GET /internal/routes manifest for service.
-func (r *Registry) SetServiceManifest(service string, routes []*Route) {
-	r.mu.Lock()
-	if len(routes) == 0 {
-		delete(r.manifests, service)
-	} else {
-		r.manifests[service] = routes
-	}
-	r.mu.Unlock()
-}
-
-func (r *Registry) Config() *Config {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.cfg
-}
-
-func (r *Registry) ServiceCount() int {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	seen := map[string]bool{}
-	for name, s := range r.cfg.Services {
-		if s.Target != nil {
-			seen[name] = true
-		}
-	}
-	if r.snap != nil {
-		for name, s := range r.snap.Services {
-			if s.Target != nil {
-				seen[name] = true
-			}
-		}
-	}
-	return len(seen)
-}
-
-// Resolve parses /services/{service}/{upstream_path...} and resolves the target service
-// and route template. Returns (nil, nil) when the path does not address a known service.
-// When the service is known but no route template matches, Resolution.Unlisted is true
-// unless the service explicitly enabled allow_unlisted_routes: true (default-closed).
-func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
-	segs, err := Segments(escapedPath)
-	if err != nil {
-		return nil, err
-	}
-	if len(segs) < 3 || segs[0] != "services" {
-		return nil, nil
-	}
-	service := segs[1]
-	if !nameRe.MatchString(service) {
-		return nil, nil
-	}
-	prefix := "/services/" + service
-	if !strings.HasPrefix(escapedPath, prefix+"/") {
-		return nil, nil
-	}
-	upstreamPath := escapedPath[len(prefix):]
-	upstreamSegs := segs[2:]
-
-	r.mu.RLock()
-	staticSvc := r.cfg.Services[service]
-	manifestRoutes := r.manifests[service]
-	var cpSvc *DiscoveredService
-	if r.snap != nil {
-		cpSvc = r.snap.Services[service]
-	}
-	r.mu.RUnlock()
-
-	var target *url.URL
-	var timeout time.Duration
-	if staticSvc != nil && staticSvc.Target != nil {
-		target = staticSvc.Target
-	} else if cpSvc != nil && cpSvc.Target != nil {
-		target = cpSvc.Target
-	}
-	if target == nil {
-		return nil, nil
-	}
-	if staticSvc != nil && staticSvc.Timeout > 0 {
-		timeout = staticSvc.Timeout
-	} else if cpSvc != nil && cpSvc.Timeout > 0 {
-		timeout = cpSvc.Timeout
-	}
-
-	res := &Resolution{
-		Service:      service,
-		Target:       target,
-		Timeout:      timeout,
-		UpstreamPath: upstreamPath,
-		Params:       map[string]string{},
-	}
-
-	// Match route templates in priority order:
-	//   1. Explicit operator.yml routes (override escape hatch)
-	//   2. Service self-description manifest (GET /internal/routes)
-	//   3. Control-plane structured catalog (GET /internal/services)
-	var groups [][]*Route
-	if staticSvc != nil && len(staticSvc.Routes) > 0 {
-		groups = append(groups, staticSvc.Routes)
-	}
-	if len(manifestRoutes) > 0 {
-		groups = append(groups, manifestRoutes)
-	}
-	if cpSvc != nil && len(cpSvc.Routes) > 0 {
-		groups = append(groups, cpSvc.Routes)
-	}
-	for _, list := range groups {
-		for _, rt := range list {
-			if params, ok := rt.match(method, upstreamSegs); ok {
-				res.Route = rt.Path
-				res.Params = params
-				if rt.Node != "" {
-					res.NodeID = params[rt.Node]
-				}
-				res.Permissions = rt.Permissions
-				return res, nil
-			}
-		}
-	}
-
-	// Default-closed: reject unlisted paths unless explicitly opted in.
-	if staticSvc == nil || !staticSvc.AllowUnlistedRoutes {
-		res.Unlisted = true
-	}
-	return res, nil
-}
-
-// ErrBadPath is a path this gateway could read differently from the service.
-var ErrBadPath = errors.New("bad path")
-
-// Segments splits an escaped request path into decoded segments. "/" has none.
-// Dot segments, empty segments, backslashes, and encoded / or \ are ErrBadPath.
-func Segments(escaped string) ([]string, error) {
-	if !strings.HasPrefix(escaped, "/") {
-		return nil, ErrBadPath
-	}
-	if escaped == "/" {
-		return nil, nil
-	}
-	parts := strings.Split(escaped[1:], "/")
-	out := make([]string, len(parts))
-	for i, s := range parts {
-		if s == "" || strings.ContainsRune(s, '\\') {
-			return nil, ErrBadPath
-		}
-		lower := strings.ToLower(s)
-		if strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
-			return nil, ErrBadPath
-		}
-		d, err := url.PathUnescape(s)
-		if err != nil || d == "." || d == ".." {
-			return nil, ErrBadPath
-		}
-		out[i] = d
-	}
-	return out, nil
 }

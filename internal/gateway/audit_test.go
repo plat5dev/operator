@@ -32,7 +32,7 @@ func (a *recordingAudit) WriteIntent(_ context.Context, in *audit.Intent) error 
 	return a.err
 }
 
-func (a *recordingAudit) SendOutcome(requestID string, out audit.Outcome) {
+func (a *recordingAudit) SendOutcome(_ context.Context, requestID string, out audit.Outcome) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.outcomes == nil {
@@ -305,10 +305,18 @@ func TestAuditParamsAreStorable(t *testing.T) {
 	rec := &recordingAudit{}
 	up := newUpstream(t, nil)
 	h, _ := setupWith(t, up.srv.URL, fakeAuth{}, 0, rec, nil)
-	w := do(h, "GET", "/services/identity/users/a%00b%FF", map[string]string{"Authorization": "Bearer good"})
+	// Invalid UTF-8 bytes (%FF) are sanitized to U+FFFD in audit params.
+	w := do(h, "GET", "/services/identity/users/a%FFb", map[string]string{"Authorization": "Bearer good"})
 	in, _ := rec.only(t, w)
-	if got := in.Params["user_id"]; got != "a\uFFFDb\uFFFD" {
+	if got := in.Params["user_id"]; got != "a\uFFFDb" {
 		t.Fatalf("param %q", got)
+	}
+	// Encoded NUL (%00) is rejected as a bad path (400) before forwarding.
+	rec2 := &recordingAudit{}
+	h2, _ := setupWith(t, up.srv.URL, fakeAuth{}, 0, rec2, nil)
+	w2 := do(h2, "GET", "/services/identity/users/a%00b", map[string]string{"Authorization": "Bearer good"})
+	if w2.Code != http.StatusBadRequest {
+		t.Fatalf("encoded NUL status=%d, want 400", w2.Code)
 	}
 }
 

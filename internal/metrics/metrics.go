@@ -35,6 +35,16 @@ func (r *Registry) RegisterProcessCollectors() {
 	)
 }
 
+// RegisterCollector registers a custom Prometheus collector, ignoring duplicate registrations.
+func (r *Registry) RegisterCollector(c prometheus.Collector) {
+	if err := r.prom.Register(c); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if !errors.As(err, &are) {
+			panic(err)
+		}
+	}
+}
+
 // Gatherer exposes the underlying Prometheus gatherer for OTLP metric bridging.
 func (r *Registry) Gatherer() prometheus.Gatherer { return r.prom }
 
@@ -99,19 +109,100 @@ type Gauge struct {
 	g prometheus.Gauge
 }
 
-// Gauge registers a gauge set with Set.
+// Gauge registers a gauge set with Set. Reuses an existing gauge on reload.
 func (r *Registry) Gauge(name, help string) *Gauge {
 	g := prometheus.NewGauge(prometheus.GaugeOpts{Name: name, Help: help})
-	r.prom.MustRegister(g)
+	if err := r.prom.Register(g); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(prometheus.Gauge); ok {
+				g = existing
+			} else {
+				panic(err)
+			}
+		} else {
+			panic(err)
+		}
+	}
 	return &Gauge{g: g}
 }
 
 // GaugeFunc registers a gauge read from f at each scrape.
 func (r *Registry) GaugeFunc(name, help string, f func() float64) {
-	r.prom.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, f))
+	gf := prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, f)
+	if err := r.prom.Register(gf); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if !errors.As(err, &are) {
+			panic(err)
+		}
+	}
 }
 
 func (g *Gauge) Set(v float64) { g.g.Set(v) }
+
+// Value returns the current gauge value. For tests.
+func (g *Gauge) Value() float64 {
+	var m dto.Metric
+	if err := g.g.Write(&m); err != nil || m.Gauge == nil {
+		return 0
+	}
+	return m.Gauge.GetValue()
+}
+
+// GaugeVec is a labeled gauge that goes up and down per label set.
+type GaugeVec struct {
+	name   string
+	labels []string
+	vec    *prometheus.GaugeVec
+}
+
+// GaugeVec registers a labeled gauge. Reuses an existing GaugeVec on reload.
+func (r *Registry) GaugeVec(name, help string, labels ...string) *GaugeVec {
+	vec := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: name,
+		Help: help,
+	}, labels)
+	if err := r.prom.Register(vec); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			if existing, ok := are.ExistingCollector.(*prometheus.GaugeVec); ok {
+				vec = existing
+			} else {
+				panic(err)
+			}
+		} else {
+			panic(err)
+		}
+	}
+	return &GaugeVec{name: name, labels: labels, vec: vec}
+}
+
+func (g *GaugeVec) Set(v float64, values ...string) {
+	if len(values) != len(g.labels) {
+		panic(fmt.Sprintf("metrics: %s takes %d labels, got %d", g.name, len(g.labels), len(values)))
+	}
+	g.vec.WithLabelValues(values...).Set(v)
+}
+
+func (g *GaugeVec) Delete(values ...string) {
+	if len(values) == len(g.labels) {
+		g.vec.DeleteLabelValues(values...)
+	}
+}
+
+func (g *GaugeVec) Reset() { g.vec.Reset() }
+
+// Value returns the current gauge value for a label set. For tests.
+func (g *GaugeVec) Value(values ...string) float64 {
+	if len(values) != len(g.labels) {
+		return 0
+	}
+	var m dto.Metric
+	if err := g.vec.WithLabelValues(values...).Write(&m); err != nil || m.Gauge == nil {
+		return 0
+	}
+	return m.Gauge.GetValue()
+}
 
 // Histogram counts observations into cumulative buckets per label set.
 type Histogram struct {

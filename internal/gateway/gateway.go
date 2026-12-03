@@ -5,13 +5,11 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +55,7 @@ type Authorizer interface {
 // AuditWriter records the operator audit log. *audit.Writer is the real one.
 type AuditWriter interface {
 	WriteIntent(ctx context.Context, in *audit.Intent) error
-	SendOutcome(requestID string, out audit.Outcome)
+	SendOutcome(ctx context.Context, requestID string, out audit.Outcome)
 }
 
 type Config struct {
@@ -86,22 +84,24 @@ type identityHolder struct {
 }
 
 type Gateway struct {
-	registry        *routes.Registry
-	proxy           *httputil.ReverseProxy
-	defaultTimeout  time.Duration
-	transportMu     sync.RWMutex
-	transports      map[time.Duration]http.RoundTripper
-	auth            Authenticator
-	identity        atomic.Pointer[identityHolder]
-	authorizer      atomic.Pointer[authzHolder]
-	audit           AuditWriter
-	signer          *Signer
-	origins         map[string]bool
-	trustedProxies  []netip.Prefix
-	unauthenticated *metrics.Counter
-	httpRequests    *metrics.Counter
-	httpDuration    *metrics.Histogram
-	log             *slog.Logger
+	registry         *routes.Registry
+	proxy            *httputil.ReverseProxy
+	defaultTimeout   time.Duration
+	transportMu      sync.RWMutex
+	transports       map[routes.TimeoutPair]*http.Transport
+	auth             Authenticator
+	identity         atomic.Pointer[identityHolder]
+	authorizer       atomic.Pointer[authzHolder]
+	audit            AuditWriter
+	signer           *Signer
+	origins          map[string]bool
+	trustedProxies   []netip.Prefix
+	unauthenticated  *metrics.Counter
+	httpRequests     *metrics.Counter
+	httpDuration     *metrics.Histogram
+	upstreamRequests *metrics.Counter
+	upstreamDuration *metrics.Histogram
+	log              *slog.Logger
 }
 
 const (
@@ -116,8 +116,9 @@ const (
 )
 
 var (
-	errBadAsMember = errors.New("invalid or disallowed X-Plat5-As-Member header")
-	errBadReason   = errors.New("invalid X-Plat5-Operator-Reason header")
+	errBadAsMember    = errors.New("invalid X-Plat5-As-Member header")
+	errAsMemberNoNode = errors.New("X-Plat5-As-Member requires a route that resolves a node")
+	errBadReason      = errors.New("invalid X-Plat5-Operator-Reason header")
 )
 
 // Credentials the upstream never sees. Every incoming X-Plat5-* header goes too.
@@ -125,9 +126,10 @@ var stripped = []string{"Authorization", "Cookie", "X-API-Key"}
 
 // Set on every API response, as Plat5's gateway sets them.
 var securityHeaders = map[string]string{
-	"X-Content-Type-Options": "nosniff",
-	"X-Frame-Options":        "DENY",
-	"Referrer-Policy":        "strict-origin-when-cross-origin",
+	"X-Content-Type-Options":  "nosniff",
+	"X-Frame-Options":         "DENY",
+	"Referrer-Policy":         "strict-origin-when-cross-origin",
+	"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
 }
 
 func New(cfg Config) *Gateway {
@@ -142,7 +144,7 @@ func New(cfg Config) *Gateway {
 	g := &Gateway{
 		registry:       cfg.Registry,
 		defaultTimeout: timeout,
-		transports:     map[time.Duration]http.RoundTripper{},
+		transports:     map[routes.TimeoutPair]*http.Transport{},
 		auth:           cfg.Auth,
 		audit:          cfg.Audit,
 		signer:         cfg.Signer,
@@ -154,11 +156,16 @@ func New(cfg Config) *Gateway {
 			"Total HTTP requests served by the operator gateway.", "method", "route", "status"),
 		httpDuration: reg.Histogram("http_request_duration_seconds",
 			"HTTP request latency on the operator gateway.", metrics.HTTPBuckets, "method", "route"),
+		upstreamRequests: reg.Counter("upstream_requests_total",
+			"Upstream proxy requests by service and HTTP status.", "service", "status"),
+		upstreamDuration: reg.Histogram("upstream_request_duration_seconds",
+			"Latency of proxied upstream requests by service.", metrics.HTTPBuckets, "service"),
 		log: cfg.Log,
 	}
 	g.SetIdentity(cfg.Identity)
 	g.SetAuthorizer(cfg.Authorizer)
-	g.transports[timeout] = httpx.NewTransport(timeout)
+	defKey := g.normalizeTimeoutPair(0, timeout)
+	g.transports[defKey] = httpx.NewTransportWithTimeouts(defKey.Connect, defKey.Read)
 	g.proxy = g.newProxy()
 	for _, reason := range []string{"missing", "expired", "invalid"} {
 		g.unauthenticated.Add(0, reason)
@@ -191,137 +198,6 @@ func (g *Gateway) currentIdentity() Identity {
 		return h.identity
 	}
 	return nil
-}
-
-func (g *Gateway) transportFor(timeout time.Duration) http.RoundTripper {
-	if timeout <= 0 {
-		timeout = g.defaultTimeout
-	}
-	g.transportMu.RLock()
-	tr, ok := g.transports[timeout]
-	g.transportMu.RUnlock()
-	if ok {
-		return tr
-	}
-	g.transportMu.Lock()
-	defer g.transportMu.Unlock()
-	if tr, ok := g.transports[timeout]; ok {
-		return tr
-	}
-	tr = httpx.NewTransport(timeout)
-	g.transports[timeout] = tr
-	return tr
-}
-
-type forward struct {
-	res        *routes.Resolution
-	operatorID string
-	chain      []identity.Node
-	member     string
-}
-
-type forwardKey struct{}
-
-type perServiceTransport struct {
-	g *Gateway
-}
-
-func (t perServiceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	var timeout time.Duration
-	if f, ok := req.Context().Value(forwardKey{}).(*forward); ok && f != nil && f.res != nil {
-		timeout = f.res.Timeout
-	}
-	return t.g.transportFor(timeout).RoundTrip(req)
-}
-
-func (g *Gateway) newProxy() *httputil.ReverseProxy {
-	return &httputil.ReverseProxy{
-		Transport: perServiceTransport{g: g},
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			f := pr.In.Context().Value(forwardKey{}).(*forward)
-			pr.SetURL(f.res.Target)
-			// Strip /services/{service} while preserving exact percent-encoding and query string.
-			if u, err := url.ParseRequestURI(f.res.UpstreamPath); err == nil {
-				pr.Out.URL.Path = u.Path
-				pr.Out.URL.RawPath = u.RawPath
-			}
-			h := pr.Out.Header
-			for _, k := range stripped {
-				h.Del(k)
-			}
-			// A client can't name a node, a member, a reason, or an operator.
-			for k := range h {
-				if hasPrefixFold(k, plat5Prefix) {
-					h.Del(k)
-				}
-			}
-			reqID := apierr.RequestID(pr.In.Context())
-			h.Set("X-Request-ID", reqID)
-			otel.GetTextMapPropagator().Inject(pr.In.Context(), propagation.HeaderCarrier(h))
-			h.Set(operatorHeader, f.operatorID)
-			for _, n := range f.chain {
-				h.Set(kindHeader(n.Kind), n.ID)
-			}
-			if f.member != "" {
-				h.Set(memberHeader, f.member)
-			}
-			if g.signer != nil {
-				h.Set(SignatureHeader, g.signer.SignNow(pr.Out.Method, pr.Out.URL.RequestURI(), reqID, h))
-			}
-		},
-		ModifyResponse: func(res *http.Response) error {
-			f := res.Request.Context().Value(forwardKey{}).(*forward)
-			res.Header.Del("X-Request-ID")
-			for k := range securityHeaders {
-				res.Header.Del(k)
-			}
-			details := res.Header.Values(audit.DetailsHeader)
-			created := res.Header.Values(audit.CreatedHeader)
-			for k := range res.Header {
-				if hasPrefixFold(k, "Access-Control-") || hasPrefixFold(k, audit.HeaderPrefix) {
-					res.Header.Del(k)
-				}
-			}
-			if st := audit.StateFrom(res.Request.Context()); st != nil {
-				st.UpstreamStatus = res.StatusCode
-				id := apierr.RequestID(res.Request.Context())
-				if len(details) > 0 {
-					var ok bool
-					if st.Details, ok = audit.ParseDetails(details); !ok {
-						g.log.WarnContext(res.Request.Context(), "ignoring audit details that are not one ASCII JSON object within 4096 bytes",
-							"request_id", id, "service", f.res.Service)
-					}
-				}
-				if len(created) > 0 {
-					var ok bool
-					if st.CreatedID, ok = audit.ParseCreated(created); !ok {
-						g.log.WarnContext(res.Request.Context(), "ignoring an audit created id that is not one path segment of ASCII within 128 bytes",
-							"request_id", id, "service", f.res.Service)
-					}
-				}
-			}
-			return nil
-		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			if r.Context().Err() != nil {
-				if st := audit.StateFrom(r.Context()); st != nil {
-					st.ClientGone = true
-				}
-				return
-			}
-			f := r.Context().Value(forwardKey{}).(*forward)
-			g.log.WarnContext(r.Context(), "upstream failed", "request_id", apierr.RequestID(r.Context()), "service", f.res.Service, "err", err)
-			apierr.BadGateway(w, r)
-		},
-	}
-}
-
-func hasPrefixFold(s, prefix string) bool {
-	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
-}
-
-func kindHeader(kind string) string {
-	return http.CanonicalHeaderKey(plat5Prefix + strings.ReplaceAll(kind, "_", "-") + "-Id")
 }
 
 type resolved struct {
@@ -399,8 +275,17 @@ func validReason(v string) bool {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	id := httpx.NewRequestID()
-	parentCtx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	id := strings.TrimSpace(r.Header.Get("X-Request-ID"))
+	if !httpx.ValidRequestID(id) {
+		id = httpx.NewRequestID()
+	}
+
+	peerTrusted := isTrustedPeer(r, g.trustedProxies)
+	parentCtx := r.Context()
+	// Extract inbound W3C traceparent ONLY from TRUSTED_PROXIES (B-3).
+	if peerTrusted {
+		parentCtx = otel.GetTextMapPropagator().Extract(parentCtx, propagation.HeaderCarrier(r.Header))
+	}
 	ctx, span := otel.Tracer("operator").Start(parentCtx, r.Method,
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(attribute.String("http.request.method", r.Method)),
@@ -411,8 +296,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("X-Request-ID", id)
+	h.Set("Cache-Control", "no-store")
 	for k, v := range securityHeaders {
 		h.Set(k, v)
+	}
+	if r.TLS != nil || (peerTrusted && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")) {
+		h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 	if len(g.origins) > 0 {
 		h.Add("Vary", "Origin")
@@ -441,7 +330,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if state != nil {
-			g.audit.SendOutcome(id, audit.OutcomeFor(state, rec.Status, rec.Bytes))
+			g.audit.SendOutcome(r.Context(), id, audit.OutcomeFor(state, rec.Status, rec.Bytes))
 		}
 		var matchedRoute string
 		if r.URL.EscapedPath() == "/access/routes" {
@@ -479,7 +368,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if r.URL.EscapedPath() == "" {
-		apierr.InvalidRequest(w, r)
+		apierr.InvalidRequestMessage(w, r, "Request path is empty or malformed.", nil)
+		return
+	}
+	// Reject invalid/oversized HTTP methods before writing an audit intent so
+	// operator-audit does not 422 -> 503 on malformed verbs.
+	if !httpx.ValidHTTPMethod(r.Method) {
+		apierr.InvalidRequestMessage(w, r, "Invalid HTTP method.", nil)
 		return
 	}
 
@@ -529,7 +424,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reason, reasonErr = parseReason(r.Header)
 	if match != nil && asMemberErr == nil && asMember != "" && match.NodeID == "" {
 		// Acting as a member requires a route node so membership can be verified in its tree.
-		asMemberErr = errBadAsMember
+		asMemberErr = errAsMemberNoNode
 	}
 
 	// 5. Resolve node chain and acting-as member.
@@ -547,19 +442,39 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case pathErr != nil:
 		rejectStatus = http.StatusBadRequest
-		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+		rejectWrite = func() {
+			apierr.InvalidRequestMessage(w, r, "Malformed request path.", map[string]string{"reason": "bad_path"})
+		}
 	case match == nil || match.Unlisted:
 		rejectStatus = http.StatusNotFound
 		rejectWrite = func() { apierr.NotFound(w, r) }
-	case asMemberErr != nil, reasonErr != nil:
+	case errors.Is(asMemberErr, errAsMemberNoNode):
 		rejectStatus = http.StatusBadRequest
-		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+		rejectWrite = func() {
+			apierr.InvalidRequestMessage(w, r, "X-Plat5-As-Member requires a route that resolves a node.",
+				map[string]string{"header": asMemberHeader, "reason": "node_required"})
+		}
+	case asMemberErr != nil:
+		rejectStatus = http.StatusBadRequest
+		rejectWrite = func() {
+			apierr.InvalidRequestMessage(w, r, "Invalid X-Plat5-As-Member header.",
+				map[string]string{"header": asMemberHeader, "reason": "invalid_header"})
+		}
+	case reasonErr != nil:
+		rejectStatus = http.StatusBadRequest
+		rejectWrite = func() {
+			apierr.InvalidRequestMessage(w, r, "Invalid X-Plat5-Operator-Reason header.",
+				map[string]string{"header": reasonHeader, "reason": "invalid_header"})
+		}
 	case errors.Is(res.err, identity.ErrNotFound):
 		rejectStatus = http.StatusNotFound
 		rejectWrite = func() { apierr.NotFoundResource(w, r, "node", match.NodeID) }
 	case errors.Is(res.err, identity.ErrNotActive):
 		rejectStatus = http.StatusBadRequest
-		rejectWrite = func() { apierr.InvalidRequest(w, r) }
+		rejectWrite = func() {
+			apierr.InvalidRequestMessage(w, r, "Member is not active in the target node tree.",
+				map[string]string{"header": asMemberHeader, "reason": "member_not_active"})
+		}
 	case res.err != nil:
 		rejectStatus = http.StatusServiceUnavailable
 		rejectWrite = func() {
@@ -605,17 +520,38 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if !decision.Allowed {
 			if state != nil && decision.Reason != "" {
-				if raw, err := json.Marshal(map[string]string{"policy_reason": decision.Reason}); err == nil && len(raw) <= audit.MaxDetailsBytes {
-					state.Details = raw
-				}
+				state.Details = marshalPolicyReasonDetails(decision.Reason)
 			}
 			apierr.Forbidden(w, r, decision.Reason)
 			return
 		}
 	}
 
-	// 9. Forward.
-	f := &forward{res: match, operatorID: op.ID, chain: res.chain}
+	// 9. Buffer small non-streaming bodies for Content-Digest v2 signing (S-2), then forward.
+	var contentDigest string
+	if g.signer != nil {
+		var bodyErr error
+		contentDigest, bodyErr = prepareBodyDigest(r)
+		if bodyErr != nil {
+			if r.Context().Err() != nil {
+				if state != nil {
+					state.ClientGone = true
+				}
+				return
+			}
+			apierr.InvalidRequestMessage(w, r, "Failed to read request body.", nil)
+			return
+		}
+	}
+
+	f := &forward{
+		res:           match,
+		operatorID:    op.ID,
+		chain:         res.chain,
+		peerTrusted:   peerTrusted,
+		contentDigest: contentDigest,
+		startedAt:     time.Now(),
+	}
 	if asMember != "" {
 		f.member = asMember
 	}
@@ -629,180 +565,4 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) unauthorized(w http.ResponseWriter, r *http.Request, reason string) {
 	g.unauthenticated.Inc(reason)
 	apierr.Unauthorized(w, r, reason)
-}
-
-func buildAuthZENSubject(op *auth.Operator) authorizer.Subject {
-	props := map[string]any{"issuer": op.Issuer}
-	if op.Email != "" {
-		props["email"] = op.Email
-	}
-	if op.ClientID != "" {
-		props["client_id"] = op.ClientID
-	}
-	if len(op.Claims) > 0 {
-		props["claims"] = op.Claims
-	}
-	return authorizer.Subject{
-		Type:       "operator",
-		ID:         op.ID,
-		Properties: props,
-	}
-}
-
-func buildAuthZENAction(method string, m *routes.Resolution, asMember, memberType, reason string) authorizer.Action {
-	props := map[string]any{
-		"service": m.Service,
-		"method":  method,
-		"path":    m.UpstreamPath,
-	}
-	if m.Route != "" {
-		props["route"] = m.Route
-	}
-	if asMember != "" {
-		props["acting_as"] = asMember
-		if memberType != "" {
-			props["acting_as_type"] = memberType
-		}
-	}
-	if reason != "" {
-		props["reason"] = reason
-	}
-	return authorizer.Action{Name: strings.ToLower(method), Properties: props}
-}
-
-func buildAuthZENResource(m *routes.Resolution, chain []identity.Node) authorizer.Resource {
-	if len(chain) > 0 {
-		leaf := chain[len(chain)-1]
-		nodes := make([]map[string]string, len(chain))
-		props := map[string]any{
-			"root_id": chain[0].ID,
-		}
-		for i, n := range chain {
-			nodes[i] = map[string]string{"kind": n.Kind, "id": n.ID}
-			props[n.Kind+"_id"] = n.ID
-		}
-		props["nodes"] = nodes
-		if len(m.Permissions) > 0 {
-			props["plat5_permissions"] = m.Permissions
-		}
-		return authorizer.Resource{Type: leaf.Kind, ID: leaf.ID, Properties: props}
-	}
-	var props map[string]any
-	if len(m.Permissions) > 0 {
-		props = map[string]any{
-			"plat5_permissions": m.Permissions,
-		}
-	}
-	return authorizer.Resource{Type: "service", ID: m.Service, Properties: props}
-}
-
-func buildAuthZENRequest(op *auth.Operator, m *routes.Resolution, method string, res resolved, asMember, reason, ip, reqID string) authorizer.Request {
-	reqCtx := map[string]any{
-		"client_ip":  ip,
-		"request_id": reqID,
-	}
-	if len(m.Params) > 0 {
-		reqCtx["params"] = m.Params
-	}
-	return authorizer.Request{
-		Subject:  buildAuthZENSubject(op),
-		Action:   buildAuthZENAction(method, m, asMember, res.memberType, reason),
-		Resource: buildAuthZENResource(m, res.found()),
-		Context:  reqCtx,
-	}
-}
-
-func intent(r *http.Request, id string, at time.Time, ip string, op *auth.Operator, m *routes.Resolution, member, reason string, res resolved) *audit.Intent {
-	in := &audit.Intent{
-		RequestID:  id,
-		OccurredAt: audit.Timestamp(at),
-		Actor: audit.Actor{
-			Issuer:     audit.TruncateBytes(op.Issuer, audit.MaxActorBytes),
-			OperatorID: audit.TruncateBytes(op.ID, audit.MaxActorBytes),
-			Email:      optional(op.Email, audit.MaxActorBytes),
-			ClientID:   optional(op.ClientID, audit.MaxActorBytes),
-		},
-		Nodes:     []audit.Node{},
-		Method:    r.Method,
-		Params:    map[string]string{},
-		IP:        audit.TruncateBytes(ip, audit.MaxIPLen),
-		UserAgent: audit.UserAgent(r.UserAgent()),
-	}
-	if reason != "" {
-		rVal := reason
-		in.Reason = &rVal
-	}
-	if m == nil {
-		path := audit.Path(r.URL.EscapedPath())
-		in.Path = &path
-		return in
-	}
-	service := m.Service
-	in.Service = &service
-	if m.Route == "" {
-		// Known service, unlisted path.
-		path := audit.Path(m.UpstreamPath)
-		in.Path = &path
-		return in
-	}
-	template := m.Route
-	in.Route = &template
-	for k, v := range m.Params {
-		in.Params[k] = audit.TruncateBytes(v, audit.MaxParamValueBytes)
-	}
-	if chain := res.found(); len(chain) > 0 {
-		for _, n := range chain {
-			in.Nodes = append(in.Nodes, audit.Node{Kind: n.Kind, ID: n.ID})
-		}
-		root := chain[0].ID
-		in.RootID = &root
-	}
-	if res.memberType != "" {
-		in.ActingAs = &audit.ActingAs{MemberID: member, Type: res.memberType}
-	}
-	return in
-}
-
-func optional(s string, maxBytes int) *string {
-	if s == "" {
-		return nil
-	}
-	s = audit.TruncateBytes(s, maxBytes)
-	return &s
-}
-
-func (g *Gateway) logRequest(r *http.Request, id string, op *auth.Operator, m *routes.Resolution, member, reason string, res resolved, status int, d time.Duration) {
-	attrs := []any{
-		"request_id", id,
-		"method", r.Method,
-		"status", status,
-		"duration_ms", d.Milliseconds(),
-	}
-	if op != nil {
-		attrs = append(attrs, "operator_id", op.ID)
-		if op.Email != "" {
-			attrs = append(attrs, "operator_email", op.Email)
-		}
-	}
-	if reason != "" {
-		attrs = append(attrs, "reason", reason)
-	}
-	if m != nil {
-		attrs = append(attrs, "service", m.Service)
-		if m.Route != "" {
-			attrs = append(attrs, "route", m.Route)
-		} else {
-			attrs = append(attrs, "path", m.UpstreamPath)
-		}
-		if len(m.Params) > 0 {
-			attrs = append(attrs, "params", m.Params)
-		}
-		if chain := res.found(); len(chain) > 0 {
-			attrs = append(attrs, "root_id", chain[0].ID, "node_id", chain[len(chain)-1].ID)
-		}
-		if res.memberType != "" {
-			attrs = append(attrs, "member_id", member)
-		}
-	}
-	g.log.InfoContext(r.Context(), "request", attrs...)
 }

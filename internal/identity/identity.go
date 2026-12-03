@@ -11,9 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -33,8 +31,6 @@ var (
 
 const (
 	callTimeout = 2 * time.Second
-	// A full cache is cleared and refilled.
-	cacheLimit = 100_000
 	// Deeper than any tree of kinds; a longer walk is a loop.
 	maxDepth = 32
 	maxBody  = 64 << 10
@@ -43,41 +39,50 @@ const (
 // A kind name becomes a header name (X-Plat5-<Kind>-Id), so nothing else is accepted.
 var kindRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
+// reservedKinds would collide with gateway-injected X-Plat5-Operator-Id,
+// X-Plat5-Member-Id, or X-Plat5-Signature headers if ever returned by identity.
+var reservedKinds = map[string]bool{
+	"operator":  true,
+	"member":    true,
+	"signature": true,
+}
+
+func validKind(kind string) bool {
+	return kindRe.MatchString(kind) && !reservedKinds[kind]
+}
+
 // Node is one node of a chain.
 type Node struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
 }
 
-// place is what never changes about a node: its kind and parent.
-type place struct {
-	kind, parent string
-}
-
+// Client queries Plat5 identity live on every request (no unbounded cross-request
+// node cache so deleted nodes are never routed after deletion — O4-3).
 type Client struct {
 	base string
 	http *http.Client
-
-	mu    sync.RWMutex
-	nodes map[string]place
 }
 
 // New is a client of identity's public base URL. httpClient is for tests; nil is a plain one.
+// Redirects are always disabled.
 func New(baseURL string, httpClient *http.Client) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{Transport: httpx.NewTransport(0)}
+	refuseRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	return &Client{base: strings.TrimRight(baseURL, "/"), http: httpClient, nodes: map[string]place{}}
+	if httpClient == nil {
+		httpClient = httpx.NoRedirectClient(httpx.NewTransport(0))
+	} else if httpClient.CheckRedirect == nil {
+		c := *httpClient
+		c.CheckRedirect = refuseRedirect
+		httpClient = &c
+	}
+	return &Client{base: strings.TrimRight(baseURL, "/"), http: httpClient}
 }
 
-// Chain is the node and its ancestors, root first. ErrNotFound means the node itself
-// isn't there. Cached nodes are walked in memory; a cold node fetches its full chain
-// from GET /nodes/{id}'s ancestors in one call and caches every node in it.
+// Chain returns the node and its ancestors, root first, live from GET /nodes/{id}.
+// ErrNotFound means the node does not exist.
 func (c *Client) Chain(ctx context.Context, nodeID, requestID string) ([]Node, error) {
-	if chain, ok := c.cachedChain(nodeID); ok {
-		return chain, nil
-	}
-
 	var node struct {
 		ID        string  `json:"id"`
 		Kind      string  `json:"kind"`
@@ -95,7 +100,7 @@ func (c *Client) Chain(ctx context.Context, nodeID, requestID string) ([]Node, e
 		return nil, ErrNotFound
 	case status != http.StatusOK:
 		return nil, fmt.Errorf("%w: GET /nodes/%s answered %d", ErrUnavailable, nodeID, status)
-	case node.ID != nodeID || !kindRe.MatchString(node.Kind):
+	case node.ID != nodeID || !validKind(node.Kind):
 		return nil, fmt.Errorf("%w: GET /nodes/%s answered a node that can't be", ErrUnavailable, nodeID)
 	case node.ParentID == nil && len(node.Ancestors) != 0:
 		return nil, fmt.Errorf("%w: GET /nodes/%s root node has ancestors", ErrUnavailable, nodeID)
@@ -108,7 +113,7 @@ func (c *Client) Chain(ctx context.Context, nodeID, requestID string) ([]Node, e
 	chain := make([]Node, 0, len(node.Ancestors)+1)
 	seen := make(map[string]struct{}, len(node.Ancestors)+1)
 	for _, a := range node.Ancestors {
-		if a.ID == "" || !kindRe.MatchString(a.Kind) {
+		if a.ID == "" || !validKind(a.Kind) {
 			return nil, fmt.Errorf("%w: GET /nodes/%s answered an ancestor that can't be", ErrUnavailable, nodeID)
 		}
 		if _, dup := seen[a.ID]; dup {
@@ -121,45 +126,11 @@ func (c *Client) Chain(ctx context.Context, nodeID, requestID string) ([]Node, e
 		return nil, fmt.Errorf("%w: GET /nodes/%s lists itself as an ancestor", ErrUnavailable, nodeID)
 	}
 	chain = append(chain, Node{Kind: node.Kind, ID: node.ID})
-
-	c.cacheChain(chain)
 	return chain, nil
 }
 
-func (c *Client) cachedChain(nodeID string) ([]Node, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var chain []Node
-	for id := nodeID; id != ""; {
-		if len(chain) == maxDepth {
-			return nil, false
-		}
-		p, ok := c.nodes[id]
-		if !ok {
-			return nil, false
-		}
-		chain = append(chain, Node{Kind: p.kind, ID: id})
-		id = p.parent
-	}
-	slices.Reverse(chain)
-	return chain, true
-}
-
-func (c *Client) cacheChain(chain []Node) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.nodes)+len(chain) > cacheLimit {
-		clear(c.nodes)
-	}
-	parent := ""
-	for _, n := range chain {
-		c.nodes[n.ID] = place{kind: n.Kind, parent: parent}
-		parent = n.ID
-	}
-}
-
 // Member is the type of a member active in the tree rooted at rootID: user or
-// service_account. Not cached: a removed member is refused on the next request.
+// service_account. Always fetched live so removed/suspended members are refused immediately.
 func (c *Client) Member(ctx context.Context, rootID, memberID, requestID string) (string, error) {
 	var m struct {
 		ID     string `json:"id"`

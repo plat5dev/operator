@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"reflect"
 	"testing"
 	"time"
@@ -15,12 +17,15 @@ import (
 func TestParseIDPConfigValidation(t *testing.T) {
 	raw := `
 issuers:
-  - issuer: https://idp-a.example.com
+  - name: idp-a
+    issuer: https://idp-a.example.com
     jwks_uri: https://idp-a.example.com/.well-known/jwks.json
     audiences: [operator-console]
+    allowed_typ: [at+jwt]
     policy_claims:
       groups: https://idp-a.example.com/groups
-  - issuer: https://idp-b.example.com
+  - name: idp-b
+    issuer: https://idp-b.example.com
     audiences: [operator-cli]
     subject_claim: sub
     email_claim: ""
@@ -44,7 +49,8 @@ issuers:
 	// Wildcard audience forbidden (Level 3.3).
 	badWildcard := `
 issuers:
-  - issuer: https://idp.example.com
+  - name: bad
+    issuer: https://idp.example.com
     audiences: ["*"]
 `
 	if _, err := ParseIDPConfig([]byte(badWildcard)); err == nil {
@@ -54,9 +60,11 @@ issuers:
 	// Duplicate issuer forbidden.
 	badDup := `
 issuers:
-  - issuer: https://idp.example.com
+  - name: first
+    issuer: https://idp.example.com
     audiences: [a]
-  - issuer: https://idp.example.com
+  - name: second
+    issuer: https://idp.example.com
     audiences: [b]
 `
 	if _, err := ParseIDPConfig([]byte(badDup)); err == nil {
@@ -149,6 +157,7 @@ func TestMultiIssuerVerifyAndPolicyClaimMapping(t *testing.T) {
 		Expiry:   jwt.NewNumericDate(now.Add(time.Hour)),
 	}, map[string]any{
 		"email":          "b@test",
+		"email_verified": true,
 		"cognito:groups": []string{"support"},
 	})
 	opB, err := v.Verify(context.Background(), "Bearer "+tokB)
@@ -168,5 +177,37 @@ func TestMultiIssuerVerifyAndPolicyClaimMapping(t *testing.T) {
 	})
 	if _, err := v.Verify(context.Background(), "Bearer "+forged); err == nil {
 		t.Fatal("expected cross-issuer key confusion to fail")
+	}
+}
+
+func TestPerIssuerJWKSReadinessIsolation(t *testing.T) {
+	kA := ecKey(t, "kA")
+	kB := rsaKey(t, "kB")
+	idpA := newIDP(t, kA)
+	idpB := newIDP(t, kB)
+	idpB.status = http.StatusInternalServerError
+
+	v := NewMulti([]IssuerConfig{
+		{Name: "a", Issuer: "https://a.test", JWKSURI: idpA.srv.URL, Audiences: []string{"op-a"}},
+		{Name: "b", Issuer: "https://b.test", JWKSURI: idpB.srv.URL, Audiences: []string{"op-b"}},
+	}, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_ = v.Refresh(context.Background())
+
+	// Overall Ready() is false because B failed, yet tokens from ready issuer A verify cleanly.
+	if v.Ready() {
+		t.Fatal("expected Ready() false while issuer B is down")
+	}
+	now := time.Now()
+	tokA := sign(t, kA, jose.ES256, jwt.Claims{
+		Issuer: "https://a.test", Subject: "op_a", Audience: jwt.Audience{"op-a"}, Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
+	})
+	if op, err := v.Verify(context.Background(), "Bearer "+tokA); err != nil || op.ID != "op_a" {
+		t.Fatalf("issuer A should verify while issuer B is unready: op=%+v err=%v", op, err)
+	}
+	tokB := sign(t, kB, jose.RS256, jwt.Claims{
+		Issuer: "https://b.test", Subject: "op_b", Audience: jwt.Audience{"op-b"}, Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
+	})
+	if _, err := v.Verify(context.Background(), "Bearer "+tokB); !errors.Is(err, ErrNoKeys) {
+		t.Fatalf("unready issuer B token: got %v, want ErrNoKeys", err)
 	}
 }

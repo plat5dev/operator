@@ -11,72 +11,116 @@ import (
 // event before answering 204.
 const LongPollWait = 25 * time.Second
 
-// PollInterval is how often each operator-audit process reads export_seq's head,
-// so an event finalized through any replica reaches waiting readers of every
-// replica within about that long.
+// PollInterval is how often each operator-audit process reads the visible export
+// head when no local commit wakeup occurs.
 const PollInterval = time.Second
 
-// Head tracks the newest finalized_seq this process has seen, for waiting
-// long-poll readers.
+// Head tracks the newest universally visible export cursor observed by this process
+// and wakes long-polling readers safely across commits, DB resets, and PITR timeline
+// forks (O4-1, P4-1, B-2).
 type Head struct {
 	mu           sync.Mutex
-	seq          int64
-	gen          uint64        // bumped when seq moves downward (DB reset)
-	advanceEpoch uint64        // bumped each time Advance moves seq forward
-	changed      chan struct{} // closed when seq changes
-	stopped      chan struct{} // closed when Follow returns
+	cur          Cursor
+	gen          uint64        // bumped on timeline fork or backward reset
+	advanceEpoch uint64        // bumped by Advance to prevent stale Sync overwrites
+	changed      chan struct{} // closed when cur changes
+	stopped      chan struct{} // closed when Follow returns or Close is called
+	stopOnce     sync.Once
+	wake         chan struct{}
 }
 
 func NewHead() *Head {
-	return &Head{changed: make(chan struct{}), stopped: make(chan struct{})}
+	return &Head{
+		changed: make(chan struct{}),
+		stopped: make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+	}
 }
 
-// Epoch returns the current advance epoch. Callers performing an ExportHead
-// store read should capture Epoch before the read and pass it to Sync so a
-// concurrent Advance is not mistaken for a DB reset.
+// Current returns the latest visible cursor observed by this Head.
+func (h *Head) Current() Cursor {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cur
+}
+
+// Epoch returns the current advance epoch. Callers performing an ExportStatus
+// read capture Epoch before the read and pass it to Sync so a concurrent
+// Advance is not mistaken for a DB reset.
 func (h *Head) Epoch() uint64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.advanceEpoch
 }
 
-// Advance moves the head forward and wakes waiting readers. Never backward.
-func (h *Head) Advance(seq int64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if seq > h.seq {
-		h.seq = seq
-		h.advanceEpoch++
-		close(h.changed)
-		h.changed = make(chan struct{})
+// Notify coalesces an immediate wakeup for Follow after a local finalized commit.
+func (h *Head) Notify() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
 	}
 }
 
-// Sync updates the head from a fresh store read and wakes waiting readers on
-// any change. Moving downward (after a DB reset) bumps the generation so
-// waiters past the new head wake promptly for CURSOR_AHEAD, unless Advance
-// moved the head forward after readEpoch was captured (in which case the
-// lower seq is stale and ignored).
-func (h *Head) Sync(seq int64, readEpoch uint64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if seq == h.seq {
+// Advance moves the head forward on the same timeline (or initializes from zero)
+// and wakes waiting readers. Never moves backward or switches a non-empty timeline.
+func (h *Head) Advance(next Cursor) {
+	if next.IsZero() {
 		return
 	}
-	if seq < h.seq {
-		if readEpoch != h.advanceEpoch {
-			return
-		}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.cur.IsZero() {
+		h.cur = next
+		h.advanceEpoch++
+		h.broadcastLocked()
+		return
+	}
+	if next.Timeline != h.cur.Timeline {
+		return
+	}
+	if next.Compare(h.cur) > 0 {
+		h.cur = next
+		h.advanceEpoch++
+		h.broadcastLocked()
+	}
+}
+
+// Sync updates the head from a fresh store read taken after capturing readEpoch.
+// Moving downward or switching timeline bumps gen so waiters wake immediately to
+// observe CURSOR_AHEAD, unless Advance raced ahead on the same timeline.
+func (h *Head) Sync(next Cursor, readEpoch uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.advanceEpoch != readEpoch && !h.cur.IsZero() && next.Timeline == h.cur.Timeline && next.Compare(h.cur) < 0 {
+		return
+	}
+	if next == h.cur {
+		return
+	}
+	timelineChanged := !h.cur.IsZero() && next.Timeline != h.cur.Timeline
+	movedBackward := !h.cur.IsZero() && next.Timeline == h.cur.Timeline && next.Compare(h.cur) < 0
+	if timelineChanged || movedBackward {
 		h.gen++
 	}
-	h.seq = seq
+	h.cur = next
+	h.broadcastLocked()
+}
+
+func (h *Head) broadcastLocked() {
 	close(h.changed)
 	h.changed = make(chan struct{})
 }
 
-// WaitPast waits until the head is past after (or resets below it), ctx ends,
-// or Follow stops. True if the caller should re-read the feed.
-func (h *Head) WaitPast(ctx context.Context, after int64) bool {
+// Close releases all waiting long-poll readers immediately during shutdown.
+func (h *Head) Close() {
+	h.stopOnce.Do(func() {
+		close(h.stopped)
+	})
+}
+
+// WaitPast blocks until the head advances past after, resets/switches timeline,
+// ctx ends, or Head stops. Returns true if the caller should re-read the feed.
+func (h *Head) WaitPast(ctx context.Context, after Cursor) bool {
 	h.mu.Lock()
 	startGen := h.gen
 	h.mu.Unlock()
@@ -90,9 +134,9 @@ func (h *Head) WaitPast(ctx context.Context, after int64) bool {
 		default:
 		}
 		h.mu.Lock()
-		seq, gen, changed := h.seq, h.gen, h.changed
+		cur, gen, changed := h.cur, h.gen, h.changed
 		h.mu.Unlock()
-		if seq > after || gen != startGen || (gen > 0 && seq < after) {
+		if shouldWake(cur, after, gen, startGen) {
 			return true
 		}
 		select {
@@ -105,22 +149,43 @@ func (h *Head) WaitPast(ctx context.Context, after int64) bool {
 	}
 }
 
-// Follow reads the export head every interval until ctx ends. When it returns,
-// waiting readers stop waiting, so shutdown isn't held up by long-polls.
-func (h *Head) Follow(ctx context.Context, read func(context.Context) (int64, error), interval time.Duration, log *slog.Logger) {
-	defer close(h.stopped)
+func shouldWake(cur, after Cursor, gen, startGen uint64) bool {
+	if gen != startGen {
+		return true
+	}
+	if cur.IsZero() {
+		return false
+	}
+	if after.IsZero() {
+		return cur.Xid > 0 || cur.Seq > 0
+	}
+	if cur.Timeline != after.Timeline {
+		return true
+	}
+	cmp := cur.Compare(after)
+	return cmp > 0 || cmp < 0
+}
+
+// Follow reads the export head every interval (and immediately on Notify) until ctx ends.
+// When it returns, waiting readers stop waiting so shutdown isn't held up by long-polls.
+func (h *Head) Follow(ctx context.Context, read func(context.Context) (Cursor, error), interval time.Duration, log *slog.Logger) {
+	defer h.Close()
+	if interval <= 0 {
+		interval = PollInterval
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		epoch := h.Epoch()
-		if seq, err := read(ctx); err == nil {
-			h.Sync(seq, epoch)
+		if cur, err := read(ctx); err == nil {
+			h.Sync(cur, epoch)
 		} else if ctx.Err() == nil && log != nil {
 			log.Warn("audit export head poll failed", "err", err)
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.wake:
 		case <-ticker.C:
 		}
 	}

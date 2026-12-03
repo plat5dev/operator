@@ -2,6 +2,8 @@
 # Creates the audit owner and writer roles (docs/internals/audit-storage.md#roles) and the schema the owner
 # migrates. Postgres runs this once, on an empty data directory.
 set -eu
+[ -n "${AUDIT_OWNER_PASSWORD:-}" ] || { echo "AUDIT_OWNER_PASSWORD must be set" >&2; exit 1; }
+[ -n "${AUDIT_WRITER_PASSWORD:-}" ] || { echo "AUDIT_WRITER_PASSWORD must be set" >&2; exit 1; }
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
   -v owner_password="$AUDIT_OWNER_PASSWORD" -v writer_password="$AUDIT_WRITER_PASSWORD" <<'SQL'
 CREATE ROLE audit_owner LOGIN PASSWORD :'owner_password';

@@ -160,7 +160,7 @@ func TestVerify(t *testing.T) {
 		header string
 		want   error
 	}{
-		{"valid rsa", "Bearer " + sign(t, key, jose.RS256, std(now), map[string]any{"email": "a@x.test"}), nil},
+		{"valid rsa", "Bearer " + sign(t, key, jose.RS256, std(now), map[string]any{"email": "a@x.test", "email_verified": true}), nil},
 		{"valid ec", "Bearer " + sign(t, ec, jose.ES256, std(now)), nil},
 		{"scheme case", "bearer " + sign(t, key, jose.RS256, std(now)), nil},
 		{"within leeway", "Bearer " + sign(t, key, jose.RS256, withinLeeway), nil},
@@ -253,35 +253,122 @@ func TestEmailClaim(t *testing.T) {
 	p := newIDP(t, key)
 	now := time.Now()
 
-	def := newVerifier(t, p)
-	op, err := def.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, std(now), map[string]any{"email": "a@example.com"}))
-	if err != nil {
-		t.Fatal(err)
+	// Fail-closed email_verified matrix: email is ONLY accepted when email_verified === true
+	// unless trust_email_claim: true is explicitly configured.
+	matrix := []struct {
+		name      string
+		trust     bool
+		disable   bool
+		claimKey  string
+		claims    map[string]any
+		wantEmail string
+	}{
+		{"verified true", false, false, "", map[string]any{"email": "a@example.com", "email_verified": true}, "a@example.com"},
+		{"missing email_verified fails closed", false, false, "", map[string]any{"email": "a@example.com"}, ""},
+		{"email_verified false fails closed", false, false, "", map[string]any{"email": "a@example.com", "email_verified": false}, ""},
+		{"email_verified string true fails closed", false, false, "", map[string]any{"email": "a@example.com", "email_verified": "true"}, ""},
+		{"email_verified int 1 fails closed", false, false, "", map[string]any{"email": "a@example.com", "email_verified": 1}, ""},
+		{"trust_email_claim accepts missing verified", true, false, "", map[string]any{"email": "a@example.com"}, "a@example.com"},
+		{"trust_email_claim accepts false verified", true, false, "", map[string]any{"email": "a@example.com", "email_verified": false}, "a@example.com"},
+		{"disabled email claim omits even when verified", false, true, "", map[string]any{"email": "a@example.com", "email_verified": true}, ""},
+		{"nested email claim with verified true", false, false, "properties.email", map[string]any{"properties": map[string]any{"email": "b@example.com"}, "email_verified": true}, "b@example.com"},
+		{"absent email is optional", false, false, "properties.email", map[string]any{}, ""},
 	}
-	if op.Email != "a@example.com" {
-		t.Fatalf("default email = %q", op.Email)
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newVerifier(t, p, func(c *Config) {
+				c.TrustEmailClaim = tc.trust
+				c.DisableEmail = tc.disable
+				c.EmailClaim = tc.claimKey
+			})
+			op, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, std(now), tc.claims))
+			if err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			if op.Email != tc.wantEmail {
+				t.Fatalf("email = %q, want %q", op.Email, tc.wantEmail)
+			}
+		})
+	}
+}
+
+func TestIDTokenAndTypAndSubjectHardening(t *testing.T) {
+	key := rsaKey(t, "k1")
+	p := newIDP(t, key)
+	now := time.Now()
+
+	signWithTyp := func(typ string, claims ...any) string {
+		opts := &jose.SignerOptions{}
+		if typ != "" {
+			opts = opts.WithType(jose.ContentType(typ))
+		}
+		opts = opts.WithHeader("kid", key.KeyID)
+		signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key.Key}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := jwt.Signed(signer)
+		for _, c := range claims {
+			b = b.Claims(c)
+		}
+		raw, err := b.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
 
-	nested := newVerifier(t, p, func(c *Config) { c.EmailClaim = "properties.email" })
-	tok := sign(t, key, jose.RS256, std(now), map[string]any{"properties": map[string]any{"email": "b@example.com"}})
-	op, err = nested.Verify(context.Background(), "Bearer "+tok)
-	if err != nil {
-		t.Fatal(err)
+	v := newVerifier(t, p)
+
+	// OIDC ID token carrying nonce with typ=JWT or empty typ is rejected (S-1).
+	if _, err := v.Verify(context.Background(), "Bearer "+signWithTyp("JWT", std(now), map[string]any{"nonce": "n1"})); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nonce with typ=JWT: got %v, want ErrInvalid", err)
 	}
-	if op.Email != "b@example.com" {
-		t.Fatalf("nested email = %q", op.Email)
+	// Explicit non-access typ headers are always rejected.
+	for _, badTyp := range []string{"id_token", "secevent+jwt", "logout+jwt", "application/logout+jwt"} {
+		if _, err := v.Verify(context.Background(), "Bearer "+signWithTyp(badTyp, std(now))); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("typ=%q: got %v, want ErrInvalid", badTyp, err)
+		}
 	}
-	op, err = nested.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, std(now)))
-	if err != nil {
-		t.Fatalf("email is optional: %v", err)
+	// RFC 9068 at+jwt (and application/at+jwt) accepted.
+	if _, err := v.Verify(context.Background(), "Bearer "+signWithTyp("at+jwt", std(now), map[string]any{"nonce": "n1"})); err != nil {
+		t.Fatalf("at+jwt rejected: %v", err)
 	}
-	if op.Email != "" {
-		t.Fatalf("absent email = %q", op.Email)
+	if _, err := v.Verify(context.Background(), "Bearer "+signWithTyp("application/at+jwt", std(now))); err != nil {
+		t.Fatalf("application/at+jwt rejected: %v", err)
+	}
+
+	// Explicit AllowedTyp allowlist rejects JWT when only at+jwt is allowed.
+	vStrict := newVerifier(t, p, func(c *Config) { c.AllowedTyp = []string{"at+jwt"} })
+	if _, err := vStrict.Verify(context.Background(), "Bearer "+signWithTyp("JWT", std(now))); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("JWT with allowed_typ=[at+jwt]: got %v, want ErrInvalid", err)
+	}
+	if _, err := vStrict.Verify(context.Background(), "Bearer "+signWithTyp("at+jwt", std(now))); err != nil {
+		t.Fatalf("at+jwt with allowed_typ=[at+jwt]: %v", err)
+	}
+
+	// Subject trimming, control-char rejection, and 256-byte cap.
+	trimmed := std(now)
+	trimmed.Subject = "  op_trimmed  "
+	op, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, trimmed))
+	if err != nil || op.ID != "op_trimmed" {
+		t.Fatalf("trimmed sub: op=%+v err=%v", op, err)
+	}
+	tooLong := std(now)
+	tooLong.Subject = strings.Repeat("a", maxSubjectLen+1)
+	if _, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, tooLong)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overlong sub: got %v, want ErrInvalid", err)
+	}
+	ctrlSub := std(now)
+	ctrlSub.Subject = "op\x00bad"
+	if _, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, ctrlSub)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ctrl char sub: got %v, want ErrInvalid", err)
 	}
 }
 
 func TestNotReady(t *testing.T) {
-	p := newIDP(t, rsaKey(t, "k1"))
+	key := rsaKey(t, "k1")
+	p := newIDP(t, key)
 	p.status = http.StatusInternalServerError
 	v := New(Config{Issuer: issuer, JWKSURI: p.srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err := v.Refresh(context.Background()); err == nil {
@@ -290,11 +377,31 @@ func TestNotReady(t *testing.T) {
 	if v.Ready() {
 		t.Fatal("ready after failed fetch")
 	}
-	if _, err := v.Verify(context.Background(), "Bearer x.y.z"); !errors.Is(err, ErrNoKeys) {
-		t.Fatalf("err = %v", err)
+	// Syntactically valid token for the configured (unready) issuer gets ErrNoKeys.
+	if _, err := v.Verify(context.Background(), "Bearer "+sign(t, key, jose.RS256, std(time.Now()))); !errors.Is(err, ErrNoKeys) {
+		t.Fatalf("err = %v, want ErrNoKeys", err)
+	}
+	// Malformed garbage or unknown issuer gets ErrInvalid rather than leaking ErrNoKeys.
+	if _, err := v.Verify(context.Background(), "Bearer x.y.z"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("garbage err = %v, want ErrInvalid", err)
 	}
 	if _, err := v.Verify(context.Background(), ""); !errors.Is(err, ErrMissing) {
 		t.Fatalf("missing header before ready: err = %v", err)
+	}
+}
+
+func TestOversizedJWKSRejected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"keys":[`))
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxJWKSBytes+10)))
+		_, _ = w.Write([]byte(`]}`))
+	}))
+	defer srv.Close()
+
+	v := New(Config{Issuer: issuer, JWKSURI: srv.URL, Audiences: []string{audience}}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := v.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized JWKS error, got %v", err)
 	}
 }
 

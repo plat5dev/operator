@@ -129,15 +129,19 @@ func TestChain(t *testing.T) {
 		t.Fatalf("cold 3-level chain made %d calls, want 1", f.calls.Load())
 	}
 
-	// Ancestors are cached too: nodes never move.
-	if _, err := c.Chain(ctx, projectID, "req-1"); err != nil {
-		t.Fatal(err)
+	// O4-3: No cross-request cache — deleting a node is observed immediately.
+	delete(f.nodes, envID)
+	if _, err := c.Chain(ctx, envID, "req-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted node must not be served from stale cache: got %v, want ErrNotFound", err)
 	}
-	if _, err := c.Chain(ctx, orgID, "req-1"); err != nil {
-		t.Fatal(err)
-	}
-	if f.calls.Load() != 1 {
-		t.Fatalf("cached chain calls hit identity %d more times", f.calls.Load()-1)
+
+	// Reserved node kinds (operator, member, signature) are rejected to prevent X-Plat5-* header collisions.
+	for _, reserved := range []string{"operator", "member", "signature"} {
+		badID := "01jbxa99999999999999999999"
+		f.nodes[badID] = node(badID, reserved, nil)
+		if _, err := c.Chain(ctx, badID, "req-1"); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("reserved kind %q: got %v, want ErrUnavailable", reserved, err)
+		}
 	}
 
 	if _, err := c.Chain(ctx, missingID, "req-1"); !errors.Is(err, ErrNotFound) {
