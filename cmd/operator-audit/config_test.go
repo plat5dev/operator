@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plat5dev/operator/internal/apierr"
 	"github.com/plat5dev/operator/internal/metrics"
+	"github.com/plat5dev/operator/internal/signing"
 )
 
 func env(m map[string]string) func(string) string {
@@ -25,15 +30,19 @@ func TestConfigServe(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 	c, err = loadConfig("serve", env(map[string]string{
-		"DATABASE_URL":  "postgres://w@db/operator",
-		"PORT":          "05005",
-		"INTERNAL_PORT": "+8005",
+		"DATABASE_URL":                 "postgres://w@db/operator",
+		"PORT":                         "05005",
+		"INTERNAL_PORT":                "+8005",
+		"UPSTREAM_SIGNING_AUTHORITIES": "Operator-Audit:5005, localhost:5005 , ",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.Port != "5005" || c.InternalPort != "8005" {
 		t.Fatalf("canonical ports = %q / %q", c.Port, c.InternalPort)
+	}
+	if strings.Join(c.UpstreamSigningAuthorities, "|") != "operator-audit:5005|localhost:5005" {
+		t.Fatalf("authorities = %v", c.UpstreamSigningAuthorities)
 	}
 }
 
@@ -69,6 +78,7 @@ func TestConfigErrors(t *testing.T) {
 		"serve bad pending":       {"serve", map[string]string{"DATABASE_URL": "x", "AUDIT_PENDING_TIMEOUT": "100ms"}},
 		"serve req sig without k": {"serve", map[string]string{"DATABASE_URL": "x", "REQUIRE_UPSTREAM_SIGNATURE": "true"}},
 		"serve bad pub key":       {"serve", map[string]string{"DATABASE_URL": "x", "OPERATOR_SIGNING_PUBLIC_KEYS": "not-base64!!!"}},
+		"serve bad authority":     {"serve", map[string]string{"DATABASE_URL": "x", "UPSTREAM_SIGNING_AUTHORITIES": "http://operator-audit:5005"}},
 		"migrate no role":         {"migrate", map[string]string{"DATABASE_URL": "x"}},
 		"migrate no db":           {"migrate", map[string]string{"WRITER_ROLE": "w"}},
 		"healthcheck bad port":    {"healthcheck", map[string]string{"INTERNAL_PORT": "bad"}},
@@ -142,4 +152,113 @@ func TestWithRequestBoundedMetricsCardinality(t *testing.T) {
 			t.Errorf("metrics leaked high-cardinality label %q in:\n%s", forbidden, body)
 		}
 	}
+}
+
+func TestWithUpstreamSignatureRolloutAndStrictMode(t *testing.T) {
+	seed := bytes.Repeat([]byte{21}, ed25519.SeedSize)
+	signer, err := signing.NewSignerFromSeed(signing.PlaneOperator, base64.RawURLEncoding.EncodeToString(seed), "op-k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const ts = int64(1700000000)
+	verifier := signing.NewVerifier(signing.VerifierConfig{
+		OperatorKeys:        map[string]ed25519.PublicKey{"op-k1": signer.PublicKey()},
+		ExpectedAuthorities: []string{"operator-audit:5005"},
+		RequireBodyDigest:   true,
+		Now:                 func() time.Time { return time.Unix(ts, 0).UTC() },
+	})
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	signedReq := func(host string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "http://"+host+"/operator-audit-events", nil)
+		r.Host = host
+		r.Header.Set("X-Request-ID", "req-1")
+		r.Header.Set("X-Plat5-Operator-Id", "op-1")
+		r.Header.Set(signing.ContentDigestHeader, signing.EmptyBodyDigest)
+		r.Header.Set(signing.HeaderName, signer.Sign(ts, host, http.MethodGet, r.URL.RequestURI(), "req-1", signing.EmptyBodyDigest, r.Header))
+		return r
+	}
+
+	t.Run("staged rollout (require=false): allows unsigned, verifies present", func(t *testing.T) {
+		h := withUpstreamSignature(okHandler, verifier, false, log)
+
+		// Unsigned request allowed during staged rollout.
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://operator-audit:5005/operator-audit-events", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("unsigned in rollout mode: status = %d, want 200", w.Code)
+		}
+
+		// Valid signed request allowed.
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, signedReq("operator-audit:5005"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("valid signed in rollout mode: status = %d, want 200", w.Code)
+		}
+
+		// Present but invalid signature rejected with 401.
+		badSig := httptest.NewRequest(http.MethodGet, "http://operator-audit:5005/operator-audit-events", nil)
+		badSig.Header.Set(signing.HeaderName, "v2,plane=operator,kid=op-k1,t=1700000000,sig=bad")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, badSig)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid signed in rollout mode: status = %d, want 401", w.Code)
+		}
+
+		// Present empty X-Plat5-Signature header rejected with 401.
+		emptySig := httptest.NewRequest(http.MethodGet, "http://operator-audit:5005/operator-audit-events", nil)
+		emptySig.Header.Set(signing.HeaderName, "")
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, emptySig)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("empty signature header in rollout mode: status = %d, want 401", w.Code)
+		}
+
+		// Signed for wrong authority rejected with 401.
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, signedReq("wrong-host:5005"))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong authority in rollout mode: status = %d, want 401", w.Code)
+		}
+	})
+
+	t.Run("strict mode (require=true): rejects unsigned and wrong authority", func(t *testing.T) {
+		h := withUpstreamSignature(okHandler, verifier, true, log)
+
+		// Unsigned request rejected with 401.
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://operator-audit:5005/operator-audit-events", nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("unsigned in strict mode: status = %d, want 401", w.Code)
+		}
+
+		// Valid signed request for expected authority allowed.
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, signedReq("operator-audit:5005"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("valid signed in strict mode: status = %d, want 200", w.Code)
+		}
+
+		// Validly signed for unexpected authority rejected with 401.
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, signedReq("evil-host:5005"))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong authority in strict mode: status = %d, want 401", w.Code)
+		}
+
+		// Empty-body signed request missing Content-Digest is rejected with 401.
+		noDigest := httptest.NewRequest(http.MethodGet, "http://operator-audit:5005/operator-audit-events", nil)
+		noDigest.Host = "operator-audit:5005"
+		noDigest.Header.Set("X-Request-ID", "req-1")
+		noDigest.Header.Set("X-Plat5-Operator-Id", "op-1")
+		noDigest.Header.Set(signing.HeaderName, signer.Sign(ts, "operator-audit:5005", http.MethodGet, noDigest.URL.RequestURI(), "req-1", "", noDigest.Header))
+		w = httptest.NewRecorder()
+		h.ServeHTTP(w, noDigest)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("empty-body missing Content-Digest in strict mode: status = %d, want 401", w.Code)
+		}
+	})
 }

@@ -15,13 +15,14 @@ const defaultPendingTimeout = 15 * time.Minute
 
 // config is operator-audit's environment. Contract: docs/reference/env.md#operator-audit.
 type config struct {
-	Port                     string
-	InternalPort             string
-	DatabaseURL              string
-	WriterRole               string
-	PendingTimeout           time.Duration
-	OperatorSigningKeys      map[string]ed25519.PublicKey
-	RequireUpstreamSignature bool
+	Port                       string
+	InternalPort               string
+	DatabaseURL                string
+	WriterRole                 string
+	PendingTimeout             time.Duration
+	OperatorSigningKeys        map[string]ed25519.PublicKey
+	UpstreamSigningAuthorities []string
+	RequireUpstreamSignature   bool
 }
 
 // loadConfig reads what cmd needs: serve needs ports and optional signing keys,
@@ -87,6 +88,19 @@ func loadConfig(cmd string, getenv func(string) string) (config, error) {
 				c.OperatorSigningKeys = keys
 			}
 		}
+		if raw := strings.TrimSpace(getenv("UPSTREAM_SIGNING_AUTHORITIES")); raw != "" {
+			for _, item := range strings.Split(raw, ",") {
+				auth := strings.ToLower(strings.TrimSpace(item))
+				if auth == "" {
+					continue
+				}
+				if !validAuthority(auth) {
+					errs = append(errs, fmt.Errorf("UPSTREAM_SIGNING_AUTHORITIES: invalid authority %q (want host or host:port)", auth))
+					continue
+				}
+				c.UpstreamSigningAuthorities = append(c.UpstreamSigningAuthorities, auth)
+			}
+		}
 		if raw := strings.ToLower(strings.TrimSpace(getenv("REQUIRE_UPSTREAM_SIGNATURE"))); raw != "" {
 			switch raw {
 			case "true", "1":
@@ -110,4 +124,17 @@ func loadConfig(cmd string, getenv func(string) string) (config, error) {
 		errs = append(errs, errors.New("usage: operator-audit migrate|serve|prune|healthcheck"))
 	}
 	return c, errors.Join(errs...)
+}
+
+func validAuthority(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b <= 0x20 || b > 0x7e || b == '/' || b == '\\' || b == '?' || b == '#' {
+			return false
+		}
+	}
+	return true
 }

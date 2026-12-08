@@ -29,8 +29,7 @@ type store interface {
 	ApplyOutcome(ctx context.Context, requestID string, out *Outcome) (bool, error)
 	List(ctx context.Context, f Filter) ([]*Event, bool, error)
 	ExportHead(ctx context.Context) (Cursor, error)
-	ExportStatus(ctx context.Context) (ExportStatus, error)
-	Export(ctx context.Context, after Cursor, limit int) ([]*Event, bool, error)
+	ExportPage(ctx context.Context, after Cursor, limit int) (ExportPageResult, error)
 }
 
 type Handler struct {
@@ -297,12 +296,13 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	for {
 		epoch := h.head.Epoch()
-		st, err := h.store.ExportStatus(ctx)
+		page, err := h.store.ExportPage(ctx, after, limit)
 		if err != nil {
-			h.log.ErrorContext(ctx, "read audit export status", "request_id", apierr.RequestID(ctx), "err", err)
+			h.log.ErrorContext(ctx, "export audit events", "request_id", apierr.RequestID(ctx), "err", err)
 			writeStoreErr(w, r, err)
 			return
 		}
+		st := page.Status
 		h.head.Sync(st.Head, epoch)
 		if !after.IsZero() {
 			if after.Timeline != st.Head.Timeline {
@@ -329,18 +329,12 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		list, hasMore, err := h.store.Export(ctx, after, limit)
-		if err != nil {
-			h.log.ErrorContext(ctx, "export audit events", "request_id", apierr.RequestID(ctx), "err", err)
-			writeStoreErr(w, r, err)
-			return
-		}
-		if len(list) > 0 {
+		if len(page.Events) > 0 {
 			resp := exportResponse{
-				AuditEvents: make([]exportEventResponse, 0, len(list)),
-				HasMore:     hasMore,
+				AuditEvents: make([]exportEventResponse, 0, len(page.Events)),
+				HasMore:     page.HasMore,
 			}
-			for _, e := range list {
+			for _, e := range page.Events {
 				resp.AuditEvents = append(resp.AuditEvents, exportEventResponse{
 					Seq:           e.ExportCursor.String(),
 					eventResponse: toResponse(e),

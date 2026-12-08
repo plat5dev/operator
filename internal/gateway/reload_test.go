@@ -45,7 +45,7 @@ services:
     url: %s
     routes:
       - path: /projects/{project}/items
-        methods: [POST]
+        methods: [GET, POST]
         node: project
 authorizer:
   mode: disabled
@@ -133,6 +133,24 @@ authorizer:
 	if verified, err := v.VerifyHTTP(verifyReq, gotBody); err != nil || verified.Plane != signing.PlaneOperator {
 		t.Fatalf("Verifier.VerifyHTTP failed: %+v %v", verified, err)
 	}
+
+	// Empty-body GET request must also emit RFC 9530 Content-Digest of 0 bytes and verify.
+	getReq := httptest.NewRequest("GET", "/services/app/projects/"+projectID+"/items", nil)
+	getReq.Header.Set("Authorization", "Bearer good")
+	getRes := httptest.NewRecorder()
+	gw.ServeHTTP(getRes, getReq)
+	if getRes.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, body = %s", getRes.Code, getRes.Body.String())
+	}
+	if gotDigest != signing.EmptyBodyDigest {
+		t.Fatalf("empty GET Content-Digest = %q, want %q", gotDigest, signing.EmptyBodyDigest)
+	}
+	verifyGet := httptest.NewRequest(gotMethod, "http://"+gotHost+gotURI, nil)
+	verifyGet.Host = gotHost
+	verifyGet.Header = gotHeaders
+	if verified, err := v.VerifyHTTP(verifyGet, nil); err != nil || verified.Plane != signing.PlaneOperator {
+		t.Fatalf("Verifier.VerifyHTTP empty GET failed: %+v %v", verified, err)
+	}
 }
 
 type countingIdentity struct {
@@ -164,7 +182,7 @@ func TestHardeningInvariants(t *testing.T) {
 	}
 
 	// 2. Stdout request logs strip operator_email and route params PII (B-5),
-	//    and valid incoming X-Request-ID is preserved.
+	//    and client-chosen X-Request-ID is replaced with a fresh server-generated ID.
 	var logBuf bytes.Buffer
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -197,8 +215,9 @@ authorizer:
 	r.Header.Set("X-Request-ID", "client-req-42")
 	w := httptest.NewRecorder()
 	gw.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || w.Header().Get("X-Request-ID") != "client-req-42" {
-		t.Fatalf("status=%d req_id=%q", w.Code, w.Header().Get("X-Request-ID"))
+	gotReqID := w.Header().Get("X-Request-ID")
+	if w.Code != http.StatusOK || gotReqID == "client-req-42" || !generatedID.MatchString(gotReqID) {
+		t.Fatalf("status=%d req_id=%q (want fresh generated id, not client-req-42)", w.Code, gotReqID)
 	}
 	if w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") {
 		t.Fatalf("missing security headers: %v", w.Header())

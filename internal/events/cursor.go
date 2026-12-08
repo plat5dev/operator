@@ -96,3 +96,12 @@ type ExportStatus struct {
 	PrunedCursor  Cursor
 	PrunedThrough *time.Time
 }
+
+// ExportPageResult holds the export status and one page of universally visible
+// finalized events read from a single REPEATABLE READ READ ONLY snapshot so
+// concurrent pruning cannot race between status checks and event reads.
+type ExportPageResult struct {
+	Status  ExportStatus
+	Events  []*Event
+	HasMore bool
+}

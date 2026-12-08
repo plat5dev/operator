@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
 )
 
 // ParseTrustedProxies parses a comma-separated list of IP addresses and CIDRs,
@@ -66,36 +67,109 @@ func clientIP(r *http.Request, trusted []netip.Prefix) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		peerHost = host
 	}
-	if len(trusted) == 0 {
-		return peerHost
-	}
 	peerAddr, err := netip.ParseAddr(peerHost)
 	if err != nil {
 		return peerHost
 	}
 	peerAddr = peerAddr.Unmap()
-	if !isTrusted(peerAddr, trusted) {
+	if len(trusted) == 0 || !isTrusted(peerAddr, trusted) {
 		return peerAddr.String()
 	}
-	xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
-	if strings.TrimSpace(xff) == "" {
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) == 0 {
 		return peerAddr.String()
 	}
-	parts := strings.Split(xff, ",")
 	lastTrusted := peerAddr
-	for i := len(parts) - 1; i >= 0; i-- {
-		s := strings.TrimSpace(parts[i])
-		addr, err := netip.ParseAddr(s)
-		if err != nil {
-			return lastTrusted.String()
+	for hIdx := len(vals) - 1; hIdx >= 0; hIdx-- {
+		parts := strings.Split(vals[hIdx], ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			s := trimASCII(parts[i])
+			if !utf8.ValidString(s) {
+				return lastTrusted.String()
+			}
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				return lastTrusted.String()
+			}
+			addr = addr.Unmap()
+			if !isTrusted(addr, trusted) {
+				return addr.String()
+			}
+			lastTrusted = addr
 		}
-		addr = addr.Unmap()
-		if !isTrusted(addr, trusted) {
-			return addr.String()
-		}
-		lastTrusted = addr
 	}
 	return lastTrusted.String()
+}
+
+// urlScheme resolves the client-facing scheme ("https" or "http") matching
+// plat5/services/gateway's TrustedProxies::url_scheme: when the direct TCP
+// peer is in trusted, takes the rightmost comma-separated entry of the last
+// X-Forwarded-Proto header (operating on raw bytes so obs-text 0x80..0xFF in
+// earlier hops/headers never suppresses HSTS or exposes attacker headers);
+// otherwise falls back to the accepted connection scheme (r.TLS != nil).
+func urlScheme(r *http.Request, trusted []netip.Prefix) string {
+	accepted := "http"
+	if r.TLS != nil {
+		accepted = "https"
+	}
+	if !isTrustedPeer(r, trusted) {
+		return accepted
+	}
+	vals := r.Header.Values("X-Forwarded-Proto")
+	if len(vals) == 0 {
+		return accepted
+	}
+	last := vals[len(vals)-1]
+	if idx := strings.LastIndexByte(last, ','); idx >= 0 {
+		last = last[idx+1:]
+	}
+	hop := trimASCII(last)
+	if !utf8.ValidString(hop) {
+		return accepted
+	}
+	switch {
+	case equalFoldASCII(hop, "https"):
+		return "https"
+	case equalFoldASCII(hop, "http"):
+		return "http"
+	default:
+		return accepted
+	}
+}
+
+func trimASCII(s string) string {
+	start := 0
+	for start < len(s) && isASCIIWhitespace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isASCIIWhitespace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 func isTrusted(addr netip.Addr, prefixes []netip.Prefix) bool {

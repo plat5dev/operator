@@ -29,6 +29,7 @@ const (
 
 	DefaultMaxSkew    = 60 * time.Second
 	MaxDigestBodySize = 64 << 10 // 64 KiB non-streaming body digest cap
+	EmptyBodyDigest   = "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
 )
 
 var (
@@ -38,7 +39,7 @@ var (
 	ErrExpiredSignature  = errors.New("signature timestamp outside allowed skew")
 	ErrAuthorityMismatch = errors.New("request authority not allowed")
 	ErrDigestMismatch    = errors.New("Content-Digest mismatch")
-	ErrMissingDigest     = errors.New("missing Content-Digest for non-empty body")
+	ErrMissingDigest     = errors.New("missing Content-Digest for body within digest cap")
 )
 
 // ContentDigest computes the RFC 9530 SHA-256 Content-Digest header value for body.
@@ -220,6 +221,23 @@ func (s *Signer) KID() string                  { return s.kid }
 func (s *Signer) Plane() string                { return s.plane }
 func (s *Signer) PublicKey() ed25519.PublicKey { return s.priv.Public().(ed25519.PublicKey) }
 
+// SignRequest attaches RFC 9530 Content-Digest (for bodies up to MaxDigestBodySize,
+// including 0-byte empty bodies) and X-Plat5-Signature v2 to req.
+func (s *Signer) SignRequest(req *http.Request, requestID string, body []byte) {
+	var digest string
+	if len(body) <= MaxDigestBodySize {
+		digest = ContentDigest(body)
+		req.Header.Set(ContentDigestHeader, digest)
+	} else {
+		req.Header.Del(ContentDigestHeader)
+	}
+	authority := req.Host
+	if authority == "" && req.URL != nil {
+		authority = req.URL.Host
+	}
+	req.Header.Set(HeaderName, s.SignNow(authority, req.Method, req.URL.RequestURI(), requestID, digest, req.Header))
+}
+
 // SignNow produces the X-Plat5-Signature v2 header value using the current UTC wall clock.
 func (s *Signer) SignNow(authority, method, pathAndQuery, requestID, contentDigest string, headers http.Header) string {
 	return s.Sign(time.Now().UTC().Unix(), authority, method, pathAndQuery, requestID, contentDigest, headers)
@@ -305,10 +323,34 @@ type Verified struct {
 
 // VerifyHTTP checks an incoming *http.Request and its body bytes.
 func (v *Verifier) VerifyHTTP(r *http.Request, body []byte) (*Verified, error) {
-	sigHeader := strings.TrimSpace(r.Header.Get(HeaderName))
+	sigVals := r.Header.Values(HeaderName)
+	if len(sigVals) == 0 {
+		return nil, ErrMissingSignature
+	}
+	if len(sigVals) > 1 {
+		return nil, ErrInvalidSignature
+	}
+	sigHeader := strings.TrimSpace(sigVals[0])
 	if sigHeader == "" {
 		return nil, ErrMissingSignature
 	}
+	reqIDVals := r.Header.Values("X-Request-ID")
+	if len(reqIDVals) > 1 {
+		return nil, ErrInvalidSignature
+	}
+	var reqID string
+	if len(reqIDVals) == 1 {
+		reqID = reqIDVals[0]
+	}
+	digestVals := r.Header.Values(ContentDigestHeader)
+	if len(digestVals) > 1 {
+		return nil, ErrInvalidSignature
+	}
+	var digest string
+	if len(digestVals) == 1 {
+		digest = strings.TrimSpace(digestVals[0])
+	}
+
 	plane, kid, ts, sigBytes, err := parseSignatureHeader(sigHeader)
 	if err != nil {
 		return nil, err
@@ -344,17 +386,16 @@ func (v *Verifier) VerifyHTTP(r *http.Request, body []byte) (*Verified, error) {
 		return nil, ErrAuthorityMismatch
 	}
 
-	digest := strings.TrimSpace(r.Header.Get(ContentDigestHeader))
 	if digest != "" {
 		expected := ContentDigest(body)
 		if subtle.ConstantTimeCompare([]byte(digest), []byte(expected)) != 1 {
 			return nil, ErrDigestMismatch
 		}
-	} else if v.requireBody && len(body) > 0 {
+	} else if v.requireBody && len(body) <= MaxDigestBodySize {
 		return nil, ErrMissingDigest
 	}
 
-	payload := CanonicalPayload(plane, kid, ts, auth, r.Method, r.URL.RequestURI(), r.Header.Get("X-Request-ID"), digest, r.Header)
+	payload := CanonicalPayload(plane, kid, ts, auth, r.Method, r.URL.RequestURI(), reqID, digest, r.Header)
 	if !ed25519.Verify(pub, []byte(payload), sigBytes) {
 		return nil, ErrInvalidSignature
 	}
@@ -385,13 +426,19 @@ func parseSignatureHeader(raw string) (plane, kid string, ts int64, sig []byte, 
 			}
 			kid = val
 		case "t":
+			if !isCanonicalPositiveInt(val) {
+				return "", "", 0, nil, ErrInvalidSignature
+			}
 			parsed, perr := strconv.ParseInt(val, 10, 64)
 			if perr != nil || parsed <= 0 {
 				return "", "", 0, nil, ErrInvalidSignature
 			}
 			ts = parsed
 		case "sig":
-			dec, derr := base64.RawURLEncoding.DecodeString(val)
+			if strings.ContainsAny(val, "\r\n") {
+				return "", "", 0, nil, ErrInvalidSignature
+			}
+			dec, derr := base64.RawURLEncoding.Strict().DecodeString(val)
 			if derr != nil || len(dec) != ed25519.SignatureSize {
 				return "", "", 0, nil, ErrInvalidSignature
 			}
@@ -404,4 +451,17 @@ func parseSignatureHeader(raw string) (plane, kid string, ts int64, sig []byte, 
 		return "", "", 0, nil, ErrInvalidSignature
 	}
 	return plane, kid, ts, sig, nil
+}
+
+// isCanonicalPositiveInt reports whether s matches [1-9][0-9]* (no leading '+', '-', or '0').
+func isCanonicalPositiveInt(s string) bool {
+	if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

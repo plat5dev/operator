@@ -72,6 +72,79 @@ issuers:
 	}
 }
 
+func TestParseIDPConfigParityEdgeCases(t *testing.T) {
+	validYAML := `
+issuers:
+  - name: okta
+    issuer: https://okta.example.com/oauth2/default
+    jwks_uri: https://okta.example.com/oauth2/default/v1/keys?v=1
+    audiences: ["  api  ", "console"]
+    allowed_typ: ["  application/AT+JWT  ", "JWT"]
+  - name: local
+    issuer: http://[::1]:5556/dex
+    audiences: [plat5]
+    email_claim: ""
+`
+	issuers, err := ParseIDPConfig([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("expected valid config, got %v", err)
+	}
+	if issuers[0].EffectiveEmailClaim() != "email" {
+		t.Fatalf("omitted email_claim = %q, want email", issuers[0].EffectiveEmailClaim())
+	}
+	if issuers[1].EffectiveEmailClaim() != "" {
+		t.Fatalf("empty email_claim = %q, want empty", issuers[1].EffectiveEmailClaim())
+	}
+	if !reflect.DeepEqual(issuers[0].Audiences, []string{"api", "console"}) {
+		t.Fatalf("trimmed audiences = %v, want [api console]", issuers[0].Audiences)
+	}
+	if !reflect.DeepEqual(issuers[0].AllowedTyp, []string{"at+jwt", "jwt"}) {
+		t.Fatalf("normalized allowed_typ = %v, want [at+jwt jwt]", issuers[0].AllowedTyp)
+	}
+
+	rejectCases := map[string]string{
+		"email_claim_null_yaml":          "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    email_claim: null\n",
+		"email_claim_null_json":          `{"issuers":[{"name":"a","issuer":"https://idp.example.com","audiences":["api"],"email_claim":null}]}`,
+		"jwks_uri_null":                  "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: null\n    audiences: [api]\n",
+		"allowed_typ_null":               "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: null\n",
+		"policy_claims_null":             "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    policy_claims: null\n",
+		"allowed_typ_application_dup":    "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [at+jwt, application/AT+JWT]\n",
+		"allowed_typ_empty_after_prefix": "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"application/\"]\n",
+		"allowed_typ_space":              "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"bad typ\"]\n",
+		"allowed_typ_non_ascii":          "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: [\"at+jẅt\"]\n",
+		"allowed_typ_empty_list":         "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    allowed_typ: []\n",
+		"issuer_empty_host_https":        "issuers:\n  - name: a\n    issuer: \"https://\"\n    audiences: [api]\n",
+		"issuer_empty_host_with_jwks":    "issuers:\n  - name: a\n    issuer: \"https://\"\n    jwks_uri: https://idp.example.com/jwks\n    audiences: [api]\n",
+		"issuer_triple_slash":            "issuers:\n  - name: a\n    issuer: \"http:///\"\n    audiences: [api]\n",
+		"issuer_missing_host_port_only":  "issuers:\n  - name: a\n    issuer: \"http://:8080\"\n    audiences: [api]\n",
+		"issuer_empty_port":              "issuers:\n  - name: a\n    issuer: \"https://idp.example.com:\"\n    audiences: [api]\n",
+		"issuer_port_zero":               "issuers:\n  - name: a\n    issuer: \"https://idp.example.com:0\"\n    audiences: [api]\n",
+		"issuer_userinfo":                "issuers:\n  - name: a\n    issuer: \"https://user:pass@idp.example.com\"\n    audiences: [api]\n",
+		"issuer_empty_userinfo":          "issuers:\n  - name: a\n    issuer: \"https://@idp.example.com\"\n    audiences: [api]\n",
+		"issuer_fragment":                "issuers:\n  - name: a\n    issuer: \"https://idp.example.com#frag\"\n    audiences: [api]\n",
+		"issuer_trailing_fragment":       "issuers:\n  - name: a\n    issuer: \"https://idp.example.com#\"\n    audiences: [api]\n",
+		"issuer_query":                   "issuers:\n  - name: a\n    issuer: \"https://idp.example.com?a=1\"\n    audiences: [api]\n",
+		"issuer_trailing_query":          "issuers:\n  - name: a\n    issuer: \"https://idp.example.com?\"\n    audiences: [api]\n",
+		"jwks_empty_host":                "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://\"\n    audiences: [api]\n",
+		"jwks_triple_slash":              "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"http:///\"\n    audiences: [api]\n",
+		"jwks_userinfo":                  "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://user:pass@idp.example.com/jwks\"\n    audiences: [api]\n",
+		"jwks_fragment":                  "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    jwks_uri: \"https://idp.example.com/jwks#frag\"\n    audiences: [api]\n",
+		"audience_whitespace_only":       "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\"   \"]\n",
+		"audience_trimmed_wildcard":      "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\" * \"]\n",
+		"audience_duplicate_after_trim":  "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [\"api\", \" api \"]\n",
+		"subject_claim_space":            "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    subject_claim: \"bad claim\"\n",
+		"email_verified_claim_space":     "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    email_verified_claim: \"bad claim\"\n",
+		"policy_claims_invalid_value":    "issuers:\n  - name: a\n    issuer: https://idp.example.com\n    audiences: [api]\n    policy_claims:\n      roles: \"bad claim\"\n",
+	}
+	for name, raw := range rejectCases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseIDPConfig([]byte(raw)); err == nil {
+				t.Fatalf("%s: expected rejection, got nil error", name)
+			}
+		})
+	}
+}
+
 func TestClaimLookupExactKeyFirst(t *testing.T) {
 	claims := map[string]any{
 		"https://app.example.com/groups": []string{"sre", "admin"},

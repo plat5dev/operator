@@ -51,7 +51,7 @@ Authorization: Bearer …
 {
   "checks": [
     { "allowed": true },
-    { "allowed": false, "reason": "ticket reason required for writes" }
+    { "allowed": false }
   ]
 }
 ```

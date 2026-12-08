@@ -1,11 +1,17 @@
 package routes
 
 import (
+	"errors"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrControlPlaneNotReady indicates CONTROL_PLANE_URL is configured and the initial
+// service catalog snapshot has not been loaded yet, so non-static service lookups
+// must fail closed with 503 SERVICE_UNAVAILABLE instead of 404.
+var ErrControlPlaneNotReady = errors.New("control plane snapshot not loaded")
 
 // Resolution is the resolved target and matched route metadata for a
 // /services/{service}/{upstream_path...} request.
@@ -29,16 +35,18 @@ type Resolution struct {
 // (GET /internal/routes), and control-plane service discovery (GET /internal/services).
 // Safe for concurrent reads and atomic updates.
 type Registry struct {
-	mu        sync.RWMutex
-	cfg       *Config
-	snap      *ControlPlaneSnapshot
-	manifests map[string][]*Route
+	mu             sync.RWMutex
+	cfg            *Config
+	snap           *ControlPlaneSnapshot
+	manifests      map[string][]*Route
+	manifestLoaded map[string]bool
 }
 
 func NewRegistry(cfg *Config) *Registry {
 	return &Registry{
-		cfg:       cfg,
-		manifests: map[string][]*Route{},
+		cfg:            cfg,
+		manifests:      map[string][]*Route{},
+		manifestLoaded: map[string]bool{},
 	}
 }
 
@@ -51,6 +59,11 @@ func (r *Registry) SetConfig(cfg *Config) {
 	for svc := range r.manifests {
 		if _, keep := activeManifests[svc]; !keep {
 			delete(r.manifests, svc)
+		}
+	}
+	for svc := range r.manifestLoaded {
+		if _, keep := activeManifests[svc]; !keep {
+			delete(r.manifestLoaded, svc)
 		}
 	}
 	r.mu.Unlock()
@@ -69,9 +82,30 @@ func (r *Registry) ControlPlaneReady() bool {
 	return r.snap != nil
 }
 
+// ManifestsReady reports whether every service configured with an internal_url
+// has successfully loaded its GET /internal/routes manifest at least once.
+// Returns true when no services declare an internal_url.
+func (r *Registry) ManifestsReady() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.cfg == nil {
+		return true
+	}
+	for name, svc := range r.cfg.Services {
+		if svc.InternalURL != nil && !r.manifestLoaded[name] {
+			return false
+		}
+	}
+	return true
+}
+
 // SetServiceManifest atomically replaces the discovered GET /internal/routes manifest for service.
 func (r *Registry) SetServiceManifest(service string, routes []*Route) {
 	r.mu.Lock()
+	if r.manifestLoaded == nil {
+		r.manifestLoaded = map[string]bool{}
+	}
+	r.manifestLoaded[service] = true
 	if len(routes) == 0 {
 		delete(r.manifests, service)
 	} else {
@@ -159,8 +193,8 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 	if !strings.HasPrefix(escapedPath, prefix+"/") {
 		return nil, nil
 	}
-	upstreamPath := escapedPath[len(prefix):]
 	upstreamSegs := segs[2:]
+	upstreamPath := CanonicalPath(upstreamSegs)
 
 	r.mu.RLock()
 	staticSvc := r.cfg.Services[service]
@@ -169,6 +203,7 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 	if r.snap != nil {
 		cpSvc = r.snap.Services[service]
 	}
+	cpPending := r.cfg != nil && r.cfg.ControlPlaneURL != "" && r.snap == nil
 	r.mu.RUnlock()
 
 	var target *url.URL
@@ -179,6 +214,9 @@ func (r *Registry) Resolve(method, escapedPath string) (*Resolution, error) {
 		target = cpSvc.Target
 	}
 	if target == nil {
+		if cpPending {
+			return nil, ErrControlPlaneNotReady
+		}
 		return nil, nil
 	}
 	if staticSvc != nil && staticSvc.ConnectTimeout > 0 {

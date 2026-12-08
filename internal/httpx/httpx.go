@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -55,9 +56,19 @@ func NoRedirectClient(tr http.RoundTripper) *http.Client {
 // Healthcheck probes http://127.0.0.1:<port>/health/ready with a short timeout.
 // Used by distroless container HEALTHCHECK probes (S-5).
 func Healthcheck(port int) error {
+	return HealthcheckPath(port, "/health/ready")
+}
+
+// HealthcheckLive probes http://127.0.0.1:<port>/health/live with a short timeout.
+func HealthcheckLive(port int) error {
+	return HealthcheckPath(port, "/health/live")
+}
+
+// HealthcheckPath probes http://127.0.0.1:<port><path> with a short timeout.
+func HealthcheckPath(port int, path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	url := fmt.Sprintf("http://127.0.0.1:%d/health/ready", port)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -73,6 +84,21 @@ func Healthcheck(port int) error {
 		return fmt.Errorf("healthcheck %s returned status %d", url, res.StatusCode)
 	}
 	return nil
+}
+
+// ParseHealthcheckArgs parses arguments to the "healthcheck" subcommand,
+// supporting an optional --live flag (default probes /health/ready).
+func ParseHealthcheckArgs(args []string) (bool, error) {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	live := fs.Bool("live", false, "probe /health/live instead of /health/ready")
+	if err := fs.Parse(args); err != nil {
+		return false, err
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	return *live, nil
 }
 
 // NewRequestID generates a random 32-hex-character request correlation id.

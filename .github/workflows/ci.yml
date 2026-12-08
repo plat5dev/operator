@@ -39,6 +39,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: operator
     # Store and role tests need Postgres. Each test makes its own database and roles.
     services:
       postgres:
@@ -58,16 +61,27 @@ jobs:
       OPERATOR_AUDIT_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: operator
+      - name: Checkout plat5 conformance fixtures
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: plat5dev/plat5
+          path: plat5
+          sparse-checkout: |
+            testdata/conformance
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
       - name: format check
         run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - name: lint
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
+        with:
+          working-directory: operator
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 

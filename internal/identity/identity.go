@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/plat5dev/operator/internal/httpx"
+	"github.com/plat5dev/operator/internal/signing"
 )
 
 var (
@@ -60,13 +61,15 @@ type Node struct {
 // Client queries Plat5 identity live on every request (no unbounded cross-request
 // node cache so deleted nodes are never routed after deletion — O4-3).
 type Client struct {
-	base string
-	http *http.Client
+	base   string
+	http   *http.Client
+	signer *signing.Signer
 }
 
 // New is a client of identity's public base URL. httpClient is for tests; nil is a plain one.
+// When signer is non-nil, outbound GET lookups carry an X-Plat5-Signature v2 header (plane=operator).
 // Redirects are always disabled.
-func New(baseURL string, httpClient *http.Client) *Client {
+func New(baseURL string, httpClient *http.Client, signer *signing.Signer) *Client {
 	refuseRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -77,7 +80,7 @@ func New(baseURL string, httpClient *http.Client) *Client {
 		c.CheckRedirect = refuseRedirect
 		httpClient = &c
 	}
-	return &Client{base: strings.TrimRight(baseURL, "/"), http: httpClient}
+	return &Client{base: strings.TrimRight(baseURL, "/"), http: httpClient, signer: signer}
 }
 
 // Chain returns the node and its ancestors, root first, live from GET /nodes/{id}.
@@ -164,6 +167,9 @@ func (c *Client) get(ctx context.Context, path, requestID string, dst any) (int,
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Request-ID", requestID)
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
+	if c.signer != nil {
+		c.signer.SignRequest(req, requestID, nil)
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrUnavailable, err)

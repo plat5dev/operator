@@ -34,6 +34,9 @@ const migrateLockSpace int32 = 0x6f706d67 // "opmg"
 // partitionLockSpace matches ensure_partition's 2-arg advisory lock namespace.
 const partitionLockSpace int32 = 1869638768 // 0x6f707070 "oppp"
 
+// pruneLockSpace serializes concurrent prune invocations without blocking ensure_partition.
+const pruneLockSpace int32 = 0x6f707072 // "oppr"
+
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
@@ -121,16 +124,25 @@ func migrations() ([]migration, error) {
 			return nil, err
 		}
 		sqlText := string(b)
-		firstLine, _, _ := strings.Cut(sqlText, "\n")
-		noTx := strings.EqualFold(strings.TrimSpace(firstLine), "-- no-transaction")
 		out = append(out, migration{
 			version:       strings.TrimSuffix(e.Name(), ".sql"),
 			sql:           sqlText,
-			noTransaction: noTx,
+			noTransaction: isNoTransaction(sqlText),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].version < out[j].version })
 	return out, nil
+}
+
+func isNoTransaction(sql string) bool {
+	for _, line := range strings.Split(sql, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		return strings.EqualFold(trimmed, "-- no-transaction")
+	}
+	return false
 }
 
 // LatestVersion is the newest migration this binary carries.
@@ -205,17 +217,22 @@ func MigrateWithOptions(ctx context.Context, pool *pgxpool.Pool, writerRole stri
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 
-	unknown, err := unknownMigrations(ctx, conn, ms)
+	applied, err := readAppliedVersions(ctx, conn)
 	if err != nil {
 		return err
 	}
-	if len(unknown) > 0 {
-		if strict {
-			return fmt.Errorf("schema has migration(s) %s that this build doesn't know; refusing in --strict mode", strings.Join(unknown, ", "))
-		}
+	knownVersions := make([]string, len(ms))
+	for i, m := range ms {
+		knownVersions[i] = m.version
+	}
+	ahead, err := checkVersionHistory(applied, knownVersions, strict)
+	if err != nil {
+		return err
+	}
+	if len(ahead) > 0 {
 		if logger != nil {
 			logger.Warn("database schema is ahead of this binary; skipping migrations and grant changes for rollback safety",
-				"unknown_migrations", unknown, "binary_latest", LatestVersion())
+				"ahead_versions", ahead, "binary_latest", LatestVersion())
 		}
 		return nil
 	}
@@ -277,11 +294,7 @@ func MigrateWithOptions(ctx context.Context, pool *pgxpool.Pool, writerRole stri
 	})
 }
 
-func unknownMigrations(ctx context.Context, conn *pgxpool.Conn, ms []migration) ([]string, error) {
-	known := make(map[string]bool, len(ms))
-	for _, m := range ms {
-		known[m.version] = true
-	}
+func readAppliedVersions(ctx context.Context, conn *pgxpool.Conn) ([]string, error) {
 	rows, err := conn.Query(ctx, `SELECT version FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
@@ -290,13 +303,48 @@ func unknownMigrations(ctx context.Context, conn *pgxpool.Conn, ms []migration) 
 	if err != nil {
 		return nil, fmt.Errorf("read schema_migrations: %w", err)
 	}
-	var unknown []string
+	return applied, nil
+}
+
+// checkVersionHistory inspects applied migration versions against the sorted
+// knownVersions carried by this binary. Returns strictly-ahead versions when
+// the database is cleanly ahead (!strict, all unknown versions > latest, and
+// all known versions already applied), or an error on strict mode / divergent history.
+func checkVersionHistory(applied, knownVersions []string, strict bool) ([]string, error) {
+	known := make(map[string]bool, len(knownVersions))
+	for _, v := range knownVersions {
+		known[v] = true
+	}
+	latest := ""
+	if len(knownVersions) > 0 {
+		latest = knownVersions[len(knownVersions)-1]
+	}
+
+	var ahead []string
 	for _, v := range applied {
-		if !known[v] {
-			unknown = append(unknown, v)
+		if known[v] {
+			continue
+		}
+		if strict {
+			return nil, fmt.Errorf("schema has migration %q that this build doesn't know; refusing in --strict mode", v)
+		}
+		if latest != "" && v <= latest {
+			return nil, fmt.Errorf("schema has divergent migration %q older than binary latest %q; manual intervention required", v, latest)
+		}
+		ahead = append(ahead, v)
+	}
+	if len(ahead) > 0 {
+		appliedSet := make(map[string]bool, len(applied))
+		for _, v := range applied {
+			appliedSet[v] = true
+		}
+		for _, v := range knownVersions {
+			if !appliedSet[v] {
+				return nil, fmt.Errorf("schema is missing known migration %q while also carrying ahead migration %q; divergent history", v, ahead[0])
+			}
 		}
 	}
-	return unknown, nil
+	return ahead, nil
 }
 
 // ErrNotWriter means serve's role could change or delete history, or cannot write.

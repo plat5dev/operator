@@ -163,3 +163,109 @@ func TestEvaluateBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestValidAuthScheme(t *testing.T) {
+	valid := []string{"Bearer", "basic", "Basic", "ApiKey", "AWS4-HMAC-SHA256", "X-Custom_1.0!#$%&'*+^`|~"}
+	for _, s := range valid {
+		if !ValidAuthScheme(s) {
+			t.Errorf("ValidAuthScheme(%q) = false, want true", s)
+		}
+	}
+	invalid := []string{
+		"",
+		" ",
+		"Bearer token",
+		"Bearer\t",
+		"Bearer\r\nX-Injected: 1",
+		"basic:",
+		"a/b",
+		"a=b",
+		"a,b",
+		`"Bearer"`,
+		"bëarer",
+		string(make([]byte, maxAuthSchemeLen+1)),
+	}
+	for _, s := range invalid {
+		if ValidAuthScheme(s) {
+			t.Errorf("ValidAuthScheme(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestEvaluateAuthSchemes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		scheme     string
+		token      string
+		wantHeader string
+	}{
+		{name: "default Bearer", scheme: "", token: "cerbos-key", wantHeader: "Bearer cerbos-key"},
+		{name: "topaz basic", scheme: "basic", token: "topaz-api-key", wantHeader: "basic topaz-api-key"},
+		{name: "custom RFC 7235 token", scheme: "ApiKey", token: "k-123", wantHeader: "ApiKey k-123"},
+		{name: "empty token omits header", scheme: "basic", token: "", wantHeader: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotEvalAuth, gotBatchAuth string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/access/v1/evaluation":
+					gotEvalAuth = r.Header.Get("Authorization")
+					_ = json.NewEncoder(w).Encode(map[string]any{"decision": true})
+				case "/access/v1/evaluations":
+					gotBatchAuth = r.Header.Get("Authorization")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"evaluations": []map[string]any{{"decision": true}},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			c := New(Config{URL: srv.URL, Token: tc.token, AuthScheme: tc.scheme, Timeout: 2 * time.Second})
+			res, err := c.Evaluate(context.Background(), Request{
+				Subject:  Subject{Type: "operator", ID: "op_1"},
+				Action:   Action{Name: "get"},
+				Resource: Resource{Type: "service", ID: "identity"},
+			})
+			if err != nil || !res.Allowed {
+				t.Fatalf("Evaluate: res=%+v err=%v", res, err)
+			}
+			if gotEvalAuth != tc.wantHeader {
+				t.Fatalf("Evaluate Authorization = %q, want %q", gotEvalAuth, tc.wantHeader)
+			}
+
+			batch, err := c.EvaluateBatch(context.Background(), Subject{Type: "operator", ID: "op_1"}, nil, []BatchItem{
+				{Action: Action{Name: "get"}, Resource: Resource{Type: "service", ID: "identity"}},
+			})
+			if err != nil || len(batch) != 1 || !batch[0].Allowed {
+				t.Fatalf("EvaluateBatch: res=%+v err=%v", batch, err)
+			}
+			if gotBatchAuth != tc.wantHeader {
+				t.Fatalf("EvaluateBatch Authorization = %q, want %q", gotBatchAuth, tc.wantHeader)
+			}
+		})
+	}
+
+	// Defense-in-depth: invalid AuthScheme passed directly to New fails closed.
+	for _, bad := range []string{"Bearer extra", "Bearer\r\nX-Injected: 1", "basic:"} {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"decision": true})
+		}))
+		c := New(Config{URL: srv.URL, Token: "secret", AuthScheme: bad})
+		_, err := c.Evaluate(context.Background(), Request{
+			Subject:  Subject{Type: "operator", ID: "op_1"},
+			Action:   Action{Name: "get"},
+			Resource: Resource{Type: "service", ID: "identity"},
+		})
+		srv.Close()
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("bad scheme %q: err = %v, want ErrUnavailable", bad, err)
+		}
+		if called {
+			t.Fatalf("bad scheme %q: request must not be dispatched", bad)
+		}
+	}
+}

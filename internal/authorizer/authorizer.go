@@ -22,15 +22,43 @@ import (
 )
 
 const (
-	DefaultTimeout = 2 * time.Second
-	maxRespBytes   = 1 << 20
-	maxReasonChars = 512
+	DefaultTimeout    = 2 * time.Second
+	DefaultAuthScheme = "Bearer"
+	maxAuthSchemeLen  = 64
+	maxRespBytes      = 1 << 20
+	maxReasonChars    = 512
 	// maxBatchChunk caps each AuthZEN /access/v1/evaluations request so large
 	// batches cannot exceed PDP body limits or stall a single RPC.
 	maxBatchChunk = 50
 	maxBatchItems = 500
 	authorizerLbl = "operator"
 )
+
+// ValidAuthScheme reports whether s is a valid RFC 7235 / RFC 9110 auth-scheme
+// token (1*tchar, bounded to 64 bytes).
+func ValidAuthScheme(s string) bool {
+	if len(s) == 0 || len(s) > maxAuthSchemeLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isTchar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTchar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
 
 // ErrUnavailable means the PDP could not be reached or answered something invalid.
 // The gateway fails closed with 503.
@@ -72,27 +100,44 @@ type Result struct {
 }
 
 type Config struct {
-	URL     string
-	Timeout time.Duration
-	Token   string
-	Metrics *metrics.Registry
+	URL        string
+	Timeout    time.Duration
+	Token      string
+	AuthScheme string
+	Metrics    *metrics.Registry
 	// HTTPClient is optional (mainly for tests). Redirects are never followed.
 	HTTPClient *http.Client
 }
 
 type Client struct {
-	baseURL  string
-	timeout  time.Duration
-	token    string
-	client   *http.Client
-	requests *metrics.Counter
-	duration *metrics.Histogram
+	baseURL    string
+	timeout    time.Duration
+	token      string
+	authScheme string
+	client     *http.Client
+	requests   *metrics.Counter
+	duration   *metrics.Histogram
+}
+
+// AuthScheme returns the HTTP Authorization scheme sent when Token is non-empty.
+func (c *Client) AuthScheme() string {
+	return c.authScheme
 }
 
 func New(cfg Config) *Client {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
+	}
+	authScheme := cfg.AuthScheme
+	if authScheme == "" {
+		authScheme = DefaultAuthScheme
+	} else if !strings.ContainsAny(authScheme, "\r\n") {
+		if trimmed := strings.TrimSpace(authScheme); trimmed == "" {
+			authScheme = DefaultAuthScheme
+		} else {
+			authScheme = trimmed
+		}
 	}
 	refuseRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -110,10 +155,11 @@ func New(cfg Config) *Client {
 		reg = metrics.NewRegistry()
 	}
 	c := &Client{
-		baseURL: strings.TrimRight(cfg.URL, "/"),
-		timeout: timeout,
-		token:   cfg.Token,
-		client:  httpClient,
+		baseURL:    strings.TrimRight(cfg.URL, "/"),
+		timeout:    timeout,
+		token:      cfg.Token,
+		authScheme: authScheme,
+		client:     httpClient,
 		requests: reg.Counter("authorizer_requests_total",
 			"Outbound AuthZEN PDP requests by authorizer, operation and result.",
 			"authorizer", "operation", "result"),
@@ -239,7 +285,10 @@ func (c *Client) post(ctx context.Context, path, requestID string, body []byte) 
 		req.Header.Set("X-Request-ID", requestID)
 	}
 	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+		if !ValidAuthScheme(c.authScheme) {
+			return nil, fmt.Errorf("%w: invalid auth scheme %q", ErrUnavailable, c.authScheme)
+		}
+		req.Header.Set("Authorization", c.authScheme+" "+c.token)
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	res, err := c.client.Do(req)

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -258,5 +260,182 @@ func TestStoreExportCommitOrder(t *testing.T) {
 	head, err := s.ExportHead(ctx)
 	if err != nil || head != p2[1].ExportCursor {
 		t.Fatalf("final head: %v head=%v want %v", err, head, p2[1].ExportCursor)
+	}
+	page, err := s.ExportPage(ctx, c1, 10)
+	if err != nil || page.HasMore || len(page.Events) != 2 || page.Status.Head != head {
+		t.Fatalf("ExportPage: err=%v page=%+v want head=%v", err, page, head)
+	}
+}
+
+func TestFinalizeExportPageFailsClosedOnMissingOrPrunedRows(t *testing.T) {
+	baseTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	oldTime := time.Date(2025, 10, 15, 12, 0, 0, 0, time.UTC)
+	prunedThrough := time.Date(2025, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	c1 := Cursor{Timeline: "tl1", Xid: 10, Seq: 1}
+	c2 := Cursor{Timeline: "tl1", Xid: 20, Seq: 2}
+	c3 := Cursor{Timeline: "tl1", Xid: 30, Seq: 3}
+	c4 := Cursor{Timeline: "tl1", Xid: 40, Seq: 4}
+
+	mkEvent := func(id string, cur Cursor, at time.Time) *Event {
+		return &Event{
+			ID:           id,
+			ExportCursor: cur,
+			Intent:       Intent{RequestID: id, OccurredAt: at, Method: "GET", IP: "10.0.0.1", Outcome: OutcomeResponded},
+		}
+	}
+
+	t.Run("normal page with lookahead sets HasMore", func(t *testing.T) {
+		st := ExportStatus{Head: c3}
+		res := finalizeExportPage(st, []exportRow{
+			{cursor: c2, idxOccurredAt: baseTime, event: mkEvent("e2", c2, baseTime)},
+			{cursor: c3, idxOccurredAt: baseTime, event: mkEvent("e3", c3, baseTime)},
+		}, 1)
+		if !res.HasMore || len(res.Events) != 1 || res.Events[0].ID != "e2" || !res.Status.PrunedCursor.IsZero() {
+			t.Fatalf("unexpected normal page: %+v", res)
+		}
+	})
+
+	t.Run("missing audit_events row (e.id IS NULL) raises PrunedCursor and returns 409", func(t *testing.T) {
+		st := ExportStatus{Head: c4}
+		res := finalizeExportPage(st, []exportRow{
+			{cursor: c2, idxOccurredAt: baseTime, event: mkEvent("e2", c2, baseTime)},
+			{cursor: c3, idxOccurredAt: oldTime, event: nil}, // detached partition
+			{cursor: c4, idxOccurredAt: baseTime, event: mkEvent("e4", c4, baseTime)},
+		}, 10)
+		if len(res.Events) != 0 || res.HasMore {
+			t.Fatalf("expected empty events on missing row, got len=%d hasMore=%v", len(res.Events), res.HasMore)
+		}
+		if res.Status.PrunedCursor != c3 {
+			t.Fatalf("PrunedCursor = %v, want %v", res.Status.PrunedCursor, c3)
+		}
+
+		// Verify Handler.Export fails closed with 409 CURSOR_AHEAD reason=pruned.
+		_, srv := newHandlerMux(&stubExportPageStore{res: res}, baseTime)
+		w := call(srv, http.MethodGet, "/internal/events?after="+url.QueryEscape(c1.String()), "")
+		c, det := errEnvelope(t, w)
+		if w.Code != http.StatusConflict || c != "CURSOR_AHEAD" || det["reason"] != "pruned" {
+			t.Fatalf("handler response: status=%d code=%s details=%+v", w.Code, c, det)
+		}
+	})
+
+	t.Run("index row predating pruned_through fails closed even before detach", func(t *testing.T) {
+		st := ExportStatus{Head: c3, PrunedThrough: &prunedThrough}
+		res := finalizeExportPage(st, []exportRow{
+			{cursor: c2, idxOccurredAt: oldTime, event: mkEvent("e_old", c2, oldTime)},
+			{cursor: c3, idxOccurredAt: baseTime, event: mkEvent("e3", c3, baseTime)},
+		}, 10)
+		if len(res.Events) != 0 || res.HasMore {
+			t.Fatalf("expected empty events on pre-pruned_through row, got len=%d hasMore=%v", len(res.Events), res.HasMore)
+		}
+		if res.Status.PrunedCursor != c2 {
+			t.Fatalf("PrunedCursor = %v, want %v", res.Status.PrunedCursor, c2)
+		}
+
+		_, srv := newHandlerMux(&stubExportPageStore{res: res}, baseTime)
+		w := call(srv, http.MethodGet, "/internal/events?after="+url.QueryEscape(c1.String()), "")
+		c, det := errEnvelope(t, w)
+		if w.Code != http.StatusConflict || c != "CURSOR_AHEAD" || det["reason"] != "pruned" || det["pruned_through"] != "2025-11-01T00:00:00Z" {
+			t.Fatalf("handler response: status=%d code=%s details=%+v", w.Code, c, det)
+		}
+	})
+}
+
+func TestStoreExportPageFailsClosedDuringPruneWindow(t *testing.T) {
+	owner, writer := requirePostgres(t)
+	s := NewStore(writer)
+	ctx := context.Background()
+
+	curTime := time.Now().UTC().Truncate(time.Millisecond)
+	oldTime := monthStart(curTime).AddDate(0, -2, 14)
+	oldPartEnd := monthStart(oldTime).AddDate(0, 1, 0)
+	oldPartName := fmt.Sprintf("audit_events_y%04dm%02d", oldTime.Year(), oldTime.Month())
+
+	writeFinal := func(reqID string, at time.Time) {
+		t.Helper()
+		in := matched(reqID, "op_1", "org_1", at)
+		st := 200
+		zero := int64(0)
+		in.Outcome = OutcomeResponded
+		in.Status = &st
+		in.ResponseBytes = &zero
+		if created, err := s.CreateIntent(ctx, in); err != nil || !created {
+			t.Fatalf("CreateIntent(%s): created=%v err=%v", reqID, created, err)
+		}
+	}
+
+	writeFinal("first-live", curTime)
+	writeFinal("pruned-old", oldTime)
+	writeFinal("after-live", curTime.Add(time.Second))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st, err := s.ExportStatus(ctx)
+		if err == nil && st.Head.Seq >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for xmin visibility: st=%+v err=%v", st, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	all, _, err := s.Export(ctx, Cursor{}, 10)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("initial export: len=%d err=%v", len(all), err)
+	}
+	cFirst := all[0].ExportCursor
+	cOld := all[1].ExportCursor
+
+	_, srv := newHandlerMux(s, curTime)
+
+	// 1. Pre-detach window: pruned_through advances past oldTime while pruned_xid lags behind cOld.
+	if _, err := owner.Exec(ctx, `
+		UPDATE audit.audit_export_state
+		SET pruned_through = $1, pruned_xid = NULL, pruned_seq = NULL
+		WHERE id = true
+	`, oldPartEnd); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.ExportPage(ctx, cFirst, 10)
+	if err != nil {
+		t.Fatalf("ExportPage pre-detach: %v", err)
+	}
+	if len(page.Events) != 0 || page.HasMore || page.Status.PrunedCursor.Compare(cOld) < 0 {
+		t.Fatalf("pre-detach ExportPage = %+v, want empty events and PrunedCursor >= %v", page, cOld)
+	}
+	w := call(srv, http.MethodGet, "/internal/events?after="+url.QueryEscape(cFirst.String()), "")
+	c, det := errEnvelope(t, w)
+	if w.Code != http.StatusConflict || c != "CURSOR_AHEAD" || det["reason"] != "pruned" {
+		t.Fatalf("pre-detach handler: status=%d code=%s details=%+v", w.Code, c, det)
+	}
+
+	// 2. Post-detach / pre-index-delete window: partition detached (LEFT JOIN yields e.id IS NULL)
+	// while audit_export_index still holds the row and pruned_xid lags behind.
+	if _, err := owner.Exec(ctx, `
+		UPDATE audit.audit_export_state
+		SET pruned_through = NULL, pruned_xid = NULL, pruned_seq = NULL
+		WHERE id = true
+	`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = owner.Exec(context.Background(), "DROP TABLE IF EXISTS audit."+oldPartName)
+	})
+	if _, err := owner.Exec(ctx, "ALTER TABLE audit.audit_events DETACH PARTITION audit."+oldPartName); err != nil {
+		t.Fatalf("detach %s: %v", oldPartName, err)
+	}
+
+	page2, err := s.ExportPage(ctx, cFirst, 10)
+	if err != nil {
+		t.Fatalf("ExportPage post-detach: %v", err)
+	}
+	if len(page2.Events) != 0 || page2.HasMore || page2.Status.PrunedCursor.Compare(cOld) < 0 {
+		t.Fatalf("post-detach ExportPage = %+v, want empty events and PrunedCursor >= %v", page2, cOld)
+	}
+	w2 := call(srv, http.MethodGet, "/internal/events?after="+url.QueryEscape(cFirst.String()), "")
+	c2, det2 := errEnvelope(t, w2)
+	if w2.Code != http.StatusConflict || c2 != "CURSOR_AHEAD" || det2["reason"] != "pruned" {
+		t.Fatalf("post-detach handler: status=%d code=%s details=%+v", w2.Code, c2, det2)
 	}
 }

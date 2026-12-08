@@ -10,6 +10,15 @@ networks:
   operator_internal:
     driver: bridge
     internal: true
+  # Uncomment (and attach under services.operator.networks below) when co-located
+  # with Plat5's prod compose stack so the gateway can reach control-plane, identity,
+  # and audit directly on Plat5's Docker networks:
+  # plat5:
+  #   external: true
+  #   name: ${PLAT5_NETWORK:-plat5_plat5}
+  # plat5_internal:
+  #   external: true
+  #   name: ${PLAT5_INTERNAL_NETWORK:-plat5_plat5_internal}
 
 services:
   operator:
@@ -19,7 +28,7 @@ services:
       - "${OPERATOR_BIND_ADDR:-127.0.0.1}:5004:5004"
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      CONFIG_FILE: ${CONFIG_FILE:-/etc/operator/operator.yml}
+      CONFIG_FILE: ${CONFIG_FILE:-/operator.yml}
       CONTROL_PLANE_URL: ${CONTROL_PLANE_URL:-}
       IDENTITY_URL: ${IDENTITY_URL:-}
       IDENTITY_INTERNAL_URL: ${IDENTITY_INTERNAL_URL:-}
@@ -30,14 +39,17 @@ services:
       AUTHORIZER_URL: ${AUTHORIZER_URL:-}
       AUTHORIZER_TIMEOUT: ${AUTHORIZER_TIMEOUT:-}
       AUTHORIZER_TOKEN: ${AUTHORIZER_TOKEN:-}
+      AUTHORIZER_AUTH_SCHEME: ${AUTHORIZER_AUTH_SCHEME:-}
       # Configure EITHER IDP_CONFIG_FILE (multi-issuer) OR single-issuer AUTH_* env vars.
       IDP_CONFIG_FILE: ${IDP_CONFIG_FILE:-}
       AUTH_ISSUER: ${AUTH_ISSUER:-}
       AUTH_JWKS_URI: ${AUTH_JWKS_URI:-}
       AUTH_ALLOWED_AUDIENCES: ${AUTH_ALLOWED_AUDIENCES:-}
-      AUTH_ALLOWED_TYP: ${AUTH_ALLOWED_TYP:-}
+      AUTH_OPERATOR_ALLOWED_TYP: ${AUTH_OPERATOR_ALLOWED_TYP:-}
       AUTH_OPERATOR_ID_CLAIM: ${AUTH_OPERATOR_ID_CLAIM:-}
       AUTH_OPERATOR_EMAIL_CLAIM: ${AUTH_OPERATOR_EMAIL_CLAIM:-}
+      AUTH_OPERATOR_TRUST_EMAIL_CLAIM: ${AUTH_OPERATOR_TRUST_EMAIL_CLAIM:-}
+      JWKS_MAX_STALE_TTL: ${JWKS_MAX_STALE_TTL:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       UPSTREAM_TIMEOUT: ${UPSTREAM_TIMEOUT:-30s}
@@ -56,6 +68,9 @@ services:
     networks:
       - operator
       - operator_internal
+      # Uncomment when attaching to co-located Plat5 prod networks above:
+      # - plat5
+      # - plat5_internal
     stop_grace_period: 30s
     deploy:
       resources:
@@ -78,7 +93,9 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: ${OPERATOR_AUDIT_DATABASE_URL:-postgres://audit_writer:${AUDIT_WRITER_PASSWORD:-}@operator-postgres:5432/operator?sslmode=disable}
+      AUDIT_PENDING_TIMEOUT: ${AUDIT_PENDING_TIMEOUT:-}
       OPERATOR_SIGNING_PUBLIC_KEYS: ${OPERATOR_SIGNING_PUBLIC_KEYS:-}
+      UPSTREAM_SIGNING_AUTHORITIES: ${UPSTREAM_SIGNING_AUTHORITIES:-}
       REQUIRE_UPSTREAM_SIGNATURE: ${REQUIRE_UPSTREAM_SIGNATURE:-false}
       OTEL_SERVICE_NAME: operator-audit
       OTEL_RESOURCE_ATTRIBUTES: service.namespace=operator,deployment.environment=prod

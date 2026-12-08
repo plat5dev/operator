@@ -103,7 +103,7 @@ Upstream status and body pass through untranslated. An upstream that can't be re
 
 ## Request id and tracing
 
-This gateway generates a request id for every request (preserving a valid client `X-Request-ID`, replacing invalid or missing ones). The id is sent upstream, to identity, and to AuthZEN, returned on every response, and is the audit event's key. Inbound W3C `traceparent` is extracted **only** when the direct TCP peer is in `TRUSTED_PROXIES`; raw client `Traceparent`/`Tracestate`/`Baggage` headers are always stripped before the gateway injects its own active trace context upstream.
+This gateway always generates a fresh server-side request id for every request (client-supplied `X-Request-ID` is ignored). The id is sent upstream, to identity, and to AuthZEN, returned on every response, and is the audit event's key. Inbound W3C `traceparent` is extracted **only** when the direct TCP peer is in `TRUSTED_PROXIES`; raw client `Traceparent`/`Tracestate`/`Baggage` headers are always stripped before the gateway injects its own active trace context upstream.
 
 ## Lists
 

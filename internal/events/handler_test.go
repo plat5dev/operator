@@ -31,11 +31,8 @@ func (f *faultStore) ApplyOutcome(context.Context, string, *Outcome) (bool, erro
 }
 func (f *faultStore) List(context.Context, Filter) ([]*Event, bool, error) { return nil, false, f.err }
 func (f *faultStore) ExportHead(context.Context) (Cursor, error)           { return Cursor{}, f.err }
-func (f *faultStore) ExportStatus(context.Context) (ExportStatus, error) {
-	return ExportStatus{}, f.err
-}
-func (f *faultStore) Export(context.Context, Cursor, int) ([]*Event, bool, error) {
-	return nil, false, f.err
+func (f *faultStore) ExportPage(context.Context, Cursor, int) (ExportPageResult, error) {
+	return ExportPageResult{}, f.err
 }
 
 func newHandlerMux(s store, fixedNow time.Time) (*Handler, http.Handler) {
@@ -403,5 +400,56 @@ func TestRoutesManifest(t *testing.T) {
 	}
 	if m.Service != "operator-audit" || len(m.Routes) != 1 || m.Routes[0].Path != "/operator-audit-events" {
 		t.Fatalf("unexpected manifest: %+v", m)
+	}
+}
+
+type stubExportPageStore struct {
+	faultStore
+	calls int
+	res   ExportPageResult
+}
+
+func (s *stubExportPageStore) ExportPage(_ context.Context, _ Cursor, _ int) (ExportPageResult, error) {
+	s.calls++
+	return s.res, nil
+}
+
+func TestExportSingleAtomicPageCall(t *testing.T) {
+	prunedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	st := &stubExportPageStore{
+		res: ExportPageResult{
+			Status: ExportStatus{
+				Head:          Cursor{Timeline: "tl1", Xid: 100, Seq: 5},
+				PrunedCursor:  Cursor{Timeline: "tl1", Xid: 50, Seq: 2},
+				PrunedThrough: &prunedAt,
+			},
+			// Even if events were present, status check from the same snapshot must fail closed with 409.
+			Events: []*Event{{
+				ID:           "e3",
+				ExportCursor: Cursor{Timeline: "tl1", Xid: 60, Seq: 3},
+				Intent:       Intent{RequestID: "r3", OccurredAt: now, Method: "GET", IP: "10.0.0.1", Outcome: OutcomeResponded},
+			}},
+		},
+	}
+	_, srv := newHandlerMux(st, now)
+
+	// Cursor behind pruned watermark -> 409 CURSOR_AHEAD reason=pruned in 1 atomic store call.
+	w := call(srv, "GET", "/internal/events?after="+url.QueryEscape("tl1:40:1"), "")
+	c, det := errEnvelope(t, w)
+	if w.Code != http.StatusConflict || c != "CURSOR_AHEAD" || det["reason"] != "pruned" || det["pruned_through"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("pruned: status=%d code=%s details=%+v", w.Code, c, det)
+	}
+	if st.calls != 1 {
+		t.Fatalf("expected 1 atomic ExportPage call, got %d", st.calls)
+	}
+
+	// Cursor at pruned watermark -> returns events from the same single ExportPage call.
+	st.calls = 0
+	w2 := call(srv, "GET", "/internal/events?after="+url.QueryEscape("tl1:50:2"), "")
+	if w2.Code != http.StatusOK {
+		t.Fatalf("at pruned watermark: status=%d body=%s", w2.Code, w2.Body)
+	}
+	if st.calls != 1 {
+		t.Fatalf("expected 1 atomic ExportPage call, got %d", st.calls)
 	}
 }

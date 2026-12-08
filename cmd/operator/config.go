@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plat5dev/operator/internal/auth"
+	"github.com/plat5dev/operator/internal/authorizer"
 	"github.com/plat5dev/operator/internal/gateway"
 	"github.com/plat5dev/operator/internal/routes"
 )
@@ -24,6 +25,7 @@ type config struct {
 	AuthorizerURL         string
 	AuthorizerTimeout     time.Duration
 	AuthorizerToken       string
+	AuthorizerAuthScheme  string
 	IdentityURL           string
 	IdentityInternalURL   string
 	OperatorAuditURL      string
@@ -33,6 +35,7 @@ type config struct {
 	AllowedOrigins        []string
 	TrustedProxies        []netip.Prefix
 	UpstreamTimeout       time.Duration
+	JWKSMaxStaleTTL       time.Duration
 	// AuditURL is operator-audit's internal base URL. Empty when AUDIT_MODE=off.
 	AuditURL string
 	// Signer signs outgoing upstream requests when OPERATOR_UPSTREAM_SIGNING_KEY is set.
@@ -171,17 +174,39 @@ func loadConfig(getenv func(string) string) (config, error) {
 		errs = append(errs, fmt.Errorf("PORT (%d) and INTERNAL_PORT (%d) must differ", pPub, pInt))
 	}
 
-	authzTimeout, err := time.ParseDuration(get("AUTHORIZER_TIMEOUT", routes.DefaultAuthzTimeout.String()))
-	if err != nil || authzTimeout <= 0 {
-		errs = append(errs, errors.New("AUTHORIZER_TIMEOUT must be a positive duration such as 2s"))
+	authzTimeout := routes.DefaultAuthzTimeout
+	if rawAuthzTimeout := strings.TrimSpace(getenv("AUTHORIZER_TIMEOUT")); rawAuthzTimeout != "" {
+		d, err := parseAuthorizerTimeout(rawAuthzTimeout)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("AUTHORIZER_TIMEOUT: %w", err))
+		} else {
+			authzTimeout = d
+		}
 	}
 	c.AuthorizerTimeout = authzTimeout
+
+	rawAuthScheme := getenv("AUTHORIZER_AUTH_SCHEME")
+	if strings.ContainsAny(rawAuthScheme, "\r\n") {
+		errs = append(errs, errors.New("AUTHORIZER_AUTH_SCHEME must not contain CR or LF characters"))
+	} else if trimmed := strings.TrimSpace(rawAuthScheme); trimmed == "" {
+		c.AuthorizerAuthScheme = authorizer.DefaultAuthScheme
+	} else if !authorizer.ValidAuthScheme(trimmed) {
+		errs = append(errs, fmt.Errorf("AUTHORIZER_AUTH_SCHEME=%q must be a valid RFC 7235 auth-scheme token (e.g. Bearer or basic)", trimmed))
+	} else {
+		c.AuthorizerAuthScheme = trimmed
+	}
 
 	timeout, err := time.ParseDuration(get("UPSTREAM_TIMEOUT", "30s"))
 	if err != nil || timeout <= 0 {
 		errs = append(errs, errors.New("UPSTREAM_TIMEOUT must be a positive duration such as 30s"))
 	}
 	c.UpstreamTimeout = timeout
+
+	jwksMaxStale, err := time.ParseDuration(get("JWKS_MAX_STALE_TTL", auth.DefaultMaxStaleTTL.String()))
+	if err != nil || jwksMaxStale <= 0 {
+		errs = append(errs, errors.New("JWKS_MAX_STALE_TTL must be a positive duration such as 24h"))
+	}
+	c.JWKSMaxStaleTTL = jwksMaxStale
 
 	for _, o := range list(getenv("CORS_ALLOWED_ORIGINS")) {
 		origin, err := parseOrigin(o)
@@ -264,6 +289,52 @@ func list(s string) []string {
 		}
 	}
 	return out
+}
+
+const maxTimeoutDurationMs = int64(36_500) * 86_400 * 1000 // 36500d, safely inside int64 ns
+
+// parseAuthorizerTimeout parses a positive duration with unit ms, s, m, h, or d
+// (e.g. 500ms, 2s, 1m, 1h, 1d), rejecting zero, negative, leading zeros, invalid
+// units, and values exceeding 36500d (matching gateway and identity).
+func parseAuthorizerTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	var numPart string
+	var multMs int64
+	switch {
+	case strings.HasSuffix(s, "ms"):
+		numPart = s[:len(s)-2]
+		multMs = 1
+	case strings.HasSuffix(s, "s"):
+		numPart = s[:len(s)-1]
+		multMs = 1_000
+	case strings.HasSuffix(s, "m"):
+		numPart = s[:len(s)-1]
+		multMs = 60_000
+	case strings.HasSuffix(s, "h"):
+		numPart = s[:len(s)-1]
+		multMs = 3_600_000
+	case strings.HasSuffix(s, "d"):
+		numPart = s[:len(s)-1]
+		multMs = 86_400_000
+	default:
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	if len(numPart) == 0 || numPart[0] < '1' || numPart[0] > '9' {
+		return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+	}
+	for i := 1; i < len(numPart); i++ {
+		if numPart[i] < '0' || numPart[i] > '9' {
+			return 0, fmt.Errorf("%q is not a positive duration such as 500ms, 2s, 1m, 1h, or 1d", raw)
+		}
+	}
+	n, err := strconv.ParseInt(numPart, 10, 64)
+	if err != nil || n <= 0 || n > maxTimeoutDurationMs/multMs {
+		return 0, fmt.Errorf("%q exceeds maximum duration (36500d)", raw)
+	}
+	return time.Duration(n*multMs) * time.Millisecond, nil
 }
 
 // parseOrigin accepts scheme://host[:port] only. No wildcard.

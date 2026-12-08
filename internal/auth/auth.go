@@ -32,6 +32,10 @@ var (
 )
 
 const (
+	// DefaultMaxStaleTTL is the maximum age of cached JWKS before an unreachable
+	// issuer fails closed with ErrNoKeys.
+	DefaultMaxStaleTTL = 24 * time.Hour
+
 	leeway          = 60 * time.Second
 	refetchInterval = 30 * time.Second
 	refreshInterval = 15 * time.Minute
@@ -68,6 +72,7 @@ type Config struct {
 	TrustEmailClaim    bool
 	AllowedTyp         []string
 	PolicyClaims       []string
+	MaxStaleTTL        time.Duration
 	Client             *http.Client
 	Metrics            *metrics.Registry
 }
@@ -83,19 +88,22 @@ type Operator struct {
 }
 
 type issuerState struct {
-	cfg    IssuerConfig
-	label  string
-	client *http.Client
-	log    *slog.Logger
-	now    func() time.Time
+	cfg         IssuerConfig
+	label       string
+	client      *http.Client
+	log         *slog.Logger
+	now         func() time.Time
+	maxStaleTTL func() time.Duration
+	sleepFn     func(context.Context, time.Duration) bool
 
 	refreshCount *metrics.Counter
 	refreshDur   *metrics.Histogram
 
 	ready atomic.Bool
 
-	keysMu sync.RWMutex
-	keys   map[string]jose.JSONWebKey
+	keysMu        sync.RWMutex
+	keys          map[string]jose.JSONWebKey
+	lastRefreshed time.Time
 
 	fetchMu           sync.Mutex
 	lastAttempt       time.Time
@@ -109,6 +117,7 @@ type Verifier struct {
 	byIssuer     map[string]*issuerState
 	log          *slog.Logger
 	now          func() time.Time
+	maxStaleTTL  atomic.Int64
 	policyClaims atomic.Pointer[[]string]
 }
 
@@ -136,7 +145,11 @@ func New(cfg Config, log *slog.Logger) *Verifier {
 		TrustEmailClaim:    cfg.TrustEmailClaim,
 		AllowedTyp:         append([]string(nil), cfg.AllowedTyp...),
 	}
-	return NewMultiWithMetrics([]IssuerConfig{ic}, cfg.PolicyClaims, cfg.Client, cfg.Metrics, log)
+	v := NewMultiWithMetrics([]IssuerConfig{ic}, cfg.PolicyClaims, cfg.Client, cfg.Metrics, log)
+	if cfg.MaxStaleTTL > 0 {
+		v.SetMaxStaleTTL(cfg.MaxStaleTTL)
+	}
+	return v
 }
 
 // NewMulti constructs a Verifier trusting 1..N issuers (Contract 2).
@@ -177,6 +190,7 @@ func NewMultiWithMetrics(issuers []IssuerConfig, policyClaims []string, client *
 		log:      log,
 		now:      time.Now,
 	}
+	v.maxStaleTTL.Store(int64(DefaultMaxStaleTTL))
 	v.SetPolicyClaims(policyClaims)
 	for _, ic := range issuers {
 		if ic.SubjectClaim == "" {
@@ -202,6 +216,7 @@ func NewMultiWithMetrics(issuers []IssuerConfig, policyClaims []string, client *
 			client:       client,
 			log:          log,
 			now:          func() time.Time { return v.now() },
+			maxStaleTTL:  func() time.Duration { return time.Duration(v.maxStaleTTL.Load()) },
 			refreshCount: refreshCount,
 			refreshDur:   refreshDur,
 		}
@@ -211,19 +226,30 @@ func NewMultiWithMetrics(issuers []IssuerConfig, policyClaims []string, client *
 	return v
 }
 
+// SetMaxStaleTTL configures how long cached JWKS keys may continue to be used
+// when an issuer's JWKS endpoint becomes unreachable before failing closed with
+// ErrNoKeys. Non-positive durations reset to DefaultMaxStaleTTL (24h).
+func (v *Verifier) SetMaxStaleTTL(d time.Duration) {
+	if d <= 0 {
+		d = DefaultMaxStaleTTL
+	}
+	v.maxStaleTTL.Store(int64(d))
+}
+
 // SetPolicyClaims atomically replaces the logical JWT claim keys forwarded to AuthZEN.
 func (v *Verifier) SetPolicyClaims(paths []string) {
 	cp := append([]string(nil), paths...)
 	v.policyClaims.Store(&cp)
 }
 
-// Ready reports whether JWKS has been fetched at least once for every configured issuer.
+// Ready reports whether JWKS has been fetched and is within the max-stale TTL
+// for every configured issuer.
 func (v *Verifier) Ready() bool {
 	if len(v.issuers) == 0 {
 		return false
 	}
 	for _, st := range v.issuers {
-		if !st.ready.Load() {
+		if !st.ready.Load() || !st.isFresh() {
 			return false
 		}
 	}
@@ -262,26 +288,76 @@ func (st *issuerState) run(ctx context.Context) {
 				return
 			}
 			st.log.Warn("jwks fetch failed", "issuer", st.cfg.Issuer, "err", err, "retry_in", backoff.String())
-			select {
-			case <-ctx.Done():
+			if !st.sleep(ctx, backoff) {
 				return
-			case <-time.After(backoff):
 			}
 			backoff = min(backoff*2, 30*time.Second)
 		}
 	}
-	t := time.NewTicker(refreshInterval)
-	defer t.Stop()
+	lastFailed := false
 	for {
-		select {
-		case <-ctx.Done():
+		wait := st.nextRefreshWait(lastFailed)
+		if !st.sleep(ctx, wait) {
 			return
-		case <-t.C:
-			if err := st.RefreshWithTrigger(ctx, "background"); err != nil && ctx.Err() == nil {
-				st.log.Warn("jwks refresh failed; keeping cached keys", "issuer", st.cfg.Issuer, "err", err)
+		}
+		if err := st.RefreshWithTrigger(ctx, "background"); err != nil {
+			lastFailed = true
+			if ctx.Err() == nil {
+				if !st.isFresh() {
+					st.log.Warn("jwks refresh failed; cached keys exceeded max stale ttl, failing closed", "issuer", st.cfg.Issuer, "err", err)
+				} else {
+					st.log.Warn("jwks refresh failed; keeping cached keys", "issuer", st.cfg.Issuer, "err", err)
+				}
 			}
+		} else {
+			lastFailed = false
 		}
 	}
+}
+
+func (st *issuerState) sleep(ctx context.Context, d time.Duration) bool {
+	if st.sleepFn != nil {
+		return st.sleepFn(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (st *issuerState) effectiveMaxStaleTTL() time.Duration {
+	if st.maxStaleTTL != nil {
+		if configured := st.maxStaleTTL(); configured > 0 {
+			return configured
+		}
+	}
+	return DefaultMaxStaleTTL
+}
+
+// nextRefreshWait returns the delay before the next background JWKS refresh.
+// Healthy refreshes run at min(refreshInterval, max(ttl/2, refetchInterval)) so
+// short JWKS_MAX_STALE_TTL values (<= 15m) refresh before cached keys expire.
+// Failed or stale refreshes retry on refetchInterval backoff.
+func (st *issuerState) nextRefreshWait(lastFailed bool) time.Duration {
+	if lastFailed || !st.isFresh() {
+		return refetchInterval
+	}
+	ttl := st.effectiveMaxStaleTTL()
+	return min(refreshInterval, max(ttl/2, refetchInterval))
+}
+
+func (st *issuerState) isFresh() bool {
+	st.keysMu.RLock()
+	refreshed := st.lastRefreshed
+	st.keysMu.RUnlock()
+	if refreshed.IsZero() {
+		return false
+	}
+	return st.now().Sub(refreshed) <= st.effectiveMaxStaleTTL()
 }
 
 func (st *issuerState) Refresh(ctx context.Context) error {
@@ -315,6 +391,7 @@ func (st *issuerState) refresh(ctx context.Context, trigger string) error {
 	}
 	st.keysMu.Lock()
 	st.keys = keys
+	st.lastRefreshed = st.now()
 	st.keysMu.Unlock()
 	st.ready.Store(true)
 	return nil
@@ -518,9 +595,10 @@ func (v *Verifier) Verify(ctx context.Context, header string) (*Operator, error)
 	if !ok {
 		return nil, ErrInvalid
 	}
-	// Check JWKS readiness per-issuer: one unready secondary IdP must not break
-	// token verification for an already-ready primary IdP.
-	if !st.ready.Load() {
+	// Check JWKS readiness and max-stale TTL per-issuer: one unready or stale secondary IdP
+	// must not break token verification for an already-ready primary IdP, while a stale
+	// issuer fails closed with ErrNoKeys.
+	if !st.ready.Load() || !st.isFresh() {
 		return nil, ErrNoKeys
 	}
 

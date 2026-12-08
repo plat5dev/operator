@@ -1,7 +1,7 @@
 // Command operator is the headless operator gateway. Contract: docs/.
 //
-//	operator              run the operator gateway
-//	operator healthcheck  probe http://127.0.0.1:$INTERNAL_PORT/health/live
+//	operator                      run the operator gateway
+//	operator healthcheck [--live] probe http://127.0.0.1:$INTERNAL_PORT/health/ready (or /health/live with --live)
 package main
 
 import (
@@ -36,8 +36,9 @@ const initialManifestSyncTimeout = 2 * time.Second
 func main() {
 	if len(os.Args) > 1 {
 		if os.Args[1] == "healthcheck" {
-			if len(os.Args) > 2 {
-				fmt.Fprintf(os.Stderr, "operator healthcheck: unexpected arguments: %v\n", os.Args[2:])
+			live, err := httpx.ParseHealthcheckArgs(os.Args[2:])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "operator healthcheck: %v\n", err)
 				os.Exit(1)
 			}
 			port, err := loadHealthcheckPort(os.Getenv)
@@ -45,13 +46,18 @@ func main() {
 				fmt.Fprintf(os.Stderr, "operator healthcheck: %v\n", err)
 				os.Exit(1)
 			}
-			if err := httpx.Healthcheck(port); err != nil {
+			if live {
+				err = httpx.HealthcheckLive(port)
+			} else {
+				err = httpx.Healthcheck(port)
+			}
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "operator healthcheck: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		}
-		fmt.Fprintf(os.Stderr, "usage: operator [healthcheck]\n")
+		fmt.Fprintf(os.Stderr, "usage: operator [healthcheck [--live]]\n")
 		os.Exit(1)
 	}
 	fallbackLog := telemetry.NewLogger(os.Stdout)
@@ -61,15 +67,16 @@ func main() {
 	}
 }
 
-func buildAuthorizer(cfg routes.AuthorizerConfig, reg *metrics.Registry) (gateway.Authorizer, error) {
+func buildAuthorizer(cfg routes.AuthorizerConfig, authScheme string, reg *metrics.Registry) (gateway.Authorizer, error) {
 	if cfg.Mode == routes.AuthorizerModeDisabled {
 		return nil, nil
 	}
 	return authorizer.New(authorizer.Config{
-		URL:     cfg.URL,
-		Timeout: cfg.Timeout,
-		Token:   cfg.Token,
-		Metrics: reg,
+		URL:        cfg.URL,
+		Timeout:    cfg.Timeout,
+		Token:      cfg.Token,
+		AuthScheme: authScheme,
+		Metrics:    reg,
 	}), nil
 }
 
@@ -95,7 +102,7 @@ func run() error {
 	}
 	log := telem.Logger()
 
-	authzClient, err := buildAuthorizer(fileCfg.Authorizer, reg)
+	authzClient, err := buildAuthorizer(fileCfg.Authorizer, cfg.AuthorizerAuthScheme, reg)
 	if err != nil {
 		return err
 	}
@@ -110,6 +117,7 @@ func run() error {
 
 	var bgWG sync.WaitGroup
 	verifier := auth.NewMultiWithMetrics(cfg.Issuers, fileCfg.PolicyClaims, nil, reg, log)
+	verifier.SetMaxStaleTTL(cfg.JWKSMaxStaleTTL)
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
@@ -222,7 +230,7 @@ func run() error {
 	}
 	var auditWriter *audit.Writer
 	if identityURL != "" {
-		gwCfg.Identity = identity.New(identityURL, nil)
+		gwCfg.Identity = identity.New(identityURL, nil, cfg.Signer)
 	}
 	if cfg.AuditURL != "" {
 		auditWriter = audit.New(audit.Config{URL: cfg.AuditURL, Log: log, Metrics: reg})
@@ -244,7 +252,7 @@ func run() error {
 		if err != nil {
 			return 0, err
 		}
-		nextAuthz, err := buildAuthorizer(next.Authorizer, reg)
+		nextAuthz, err := buildAuthorizer(next.Authorizer, cfg.AuthorizerAuthScheme, reg)
 		if err != nil {
 			return 0, err
 		}
@@ -253,7 +261,7 @@ func run() error {
 		if nextIdentURL := resolveIdentityURL(next); nextIdentURL != currentIdentityURL {
 			currentIdentityURL = nextIdentURL
 			if nextIdentURL != "" {
-				gw.SetIdentity(identity.New(nextIdentURL, nil))
+				gw.SetIdentity(identity.New(nextIdentURL, nil, cfg.Signer))
 			} else {
 				gw.SetIdentity(nil)
 			}
@@ -386,15 +394,20 @@ func internalRoutes(v *auth.Verifier, registry *routes.Registry, reg *metrics.Re
 		isDraining := draining != nil && draining.Load()
 		jwksReady := v.Ready()
 		cpReady := true
-		if registry != nil && registry.Config().ControlPlaneURL != "" {
-			cpReady = registry.ControlPlaneReady()
+		manifestsReady := true
+		if registry != nil {
+			if registry.Config().ControlPlaneURL != "" {
+				cpReady = registry.ControlPlaneReady()
+			}
+			manifestsReady = registry.ManifestsReady()
 		}
 		checks := map[string]any{
 			"jwks_ready":          jwksReady,
 			"control_plane_ready": cpReady,
+			"manifests_ready":     manifestsReady,
 			"draining":            isDraining,
 		}
-		if isDraining || !jwksReady || !cpReady {
+		if isDraining || !jwksReady || !cpReady || !manifestsReady {
 			httpx.WriteHealth(w, http.StatusServiceUnavailable, "unhealthy", checks)
 			return
 		}

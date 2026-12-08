@@ -1,14 +1,23 @@
 package routes
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	plat5cfg "github.com/plat5dev/plat5/pkg/config"
 	"gopkg.in/yaml.v3"
+
+	"github.com/plat5dev/operator/internal/metrics"
 )
 
 const (
@@ -228,6 +237,9 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 	if reg.ControlPlaneReady() {
 		t.Fatal("ControlPlaneReady should be false before first snapshot")
 	}
+	if reg.ManifestsReady() {
+		t.Fatal("ManifestsReady should be false before configured internal_url manifests load")
+	}
 
 	// Load identity's self-description manifest (GET /internal/routes).
 	manifestJSON := `{
@@ -242,6 +254,14 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 		t.Fatalf("ParseRouteManifest: %v %q", err, svcName)
 	}
 	reg.SetServiceManifest(svcName, manifestRoutes)
+	if reg.ManifestsReady() {
+		t.Fatal("ManifestsReady should remain false while audit and operator-audit manifests are unloaded")
+	}
+	reg.SetServiceManifest("audit", nil)
+	reg.SetServiceManifest("operator-audit", nil)
+	if !reg.ManifestsReady() {
+		t.Fatal("ManifestsReady should be true once all internal_url manifests have loaded")
+	}
 
 	m, err := reg.Resolve("POST", "/services/identity/nodes/"+nodeID+"/children/project")
 	if err != nil || m == nil || m.Unlisted || m.Service != "identity" ||
@@ -261,12 +281,12 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 		t.Fatalf("expected opt-in passthrough, got %+v %v", m, err)
 	}
 
-	// Non-/services path or unknown service returns nil (404).
+	// Non-/services path returns nil (404), while non-static service returns ErrControlPlaneNotReady (503) before first CP snapshot.
 	if m, err := reg.Resolve("GET", "/nodes/"+nodeID); err != nil || m != nil {
 		t.Fatalf("flat path: %+v %v", m, err)
 	}
-	if m, err := reg.Resolve("GET", "/services/unknown/ping"); err != nil || m != nil {
-		t.Fatalf("unknown service: %+v %v", m, err)
+	if m, err := reg.Resolve("GET", "/services/unknown/ping"); !errors.Is(err, ErrControlPlaneNotReady) || m != nil {
+		t.Fatalf("unknown service before CP ready: m=%+v err=%v, want ErrControlPlaneNotReady", m, err)
 	}
 
 	// Feed a control-plane GET /internal/services snapshot with canonical connect/read timeouts.
@@ -319,6 +339,10 @@ func TestRegistryDefaultClosedManifestAndServicesFeed(t *testing.T) {
 	m, err = reg.Resolve("DELETE", "/services/api/secret/debug")
 	if err != nil || m == nil || !m.Unlisted {
 		t.Fatalf("expected default-closed on discovered service unlisted route, got %+v %v", m, err)
+	}
+	// After CP snapshot is loaded, truly unknown service returns (nil, nil) -> 404.
+	if m, err := reg.Resolve("GET", "/services/unknown/ping"); err != nil || m != nil {
+		t.Fatalf("unknown service after CP ready: %+v %v", m, err)
 	}
 
 	// SetConfig prunes manifests for services removed from operator.yml.
@@ -476,5 +500,130 @@ func TestParseServicesFeedMergesMultiKindSharedUpstreamRoutes(t *testing.T) {
 	}
 	if len(r.Permissions) != 2 || r.Permissions[0] != "organization:audit:read" || r.Permissions[1] != "project:audit:read" {
 		t.Fatalf("got merged permissions=%v", r.Permissions)
+	}
+}
+
+func TestCanonicalUpstreamPath(t *testing.T) {
+	if got := CanonicalPath(nil); got != "/" {
+		t.Fatalf("CanonicalPath(nil) = %q, want /", got)
+	}
+	cfg, err := Parse([]byte(`
+services:
+  billing:
+    url: https://billing.internal
+    routes:
+      - path: /admin/secrets
+        methods: [GET]
+  passthrough:
+    url: https://legacy.internal
+    allow_unlisted_routes: true
+authorizer:
+  mode: disabled
+`), Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(cfg)
+
+	m, err := reg.Resolve("GET", "/services/billing/%61dmin/secrets")
+	if err != nil || m == nil || m.Unlisted {
+		t.Fatalf("resolve billing: m=%+v err=%v", m, err)
+	}
+	if m.UpstreamPath != "/admin/secrets" {
+		t.Fatalf("billing UpstreamPath = %q, want /admin/secrets", m.UpstreamPath)
+	}
+	if m.Route != "/admin/secrets" {
+		t.Fatalf("billing Route = %q, want /admin/secrets", m.Route)
+	}
+
+	m2, err := reg.Resolve("GET", "/services/passthrough/%61dmin/secret%20file")
+	if err != nil || m2 == nil || m2.Unlisted {
+		t.Fatalf("resolve passthrough: m=%+v err=%v", m2, err)
+	}
+	if m2.UpstreamPath != "/admin/secret%20file" {
+		t.Fatalf("passthrough UpstreamPath = %q, want /admin/secret%%20file", m2.UpstreamPath)
+	}
+}
+
+func TestControlPlanePollerAdvancesCursorOnRefusedSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var (
+		mu          sync.Mutex
+		seenAfters  []string
+		rev5Replies int
+		after5Hits  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		mu.Lock()
+		seenAfters = append(seenAfters, after)
+		switch after {
+		case "":
+			rev5Replies++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"revision":5,"required_features":["future_policy_v9"],"services":{}}`)
+		case "5":
+			after5Hits++
+			hit := after5Hits
+			mu.Unlock()
+			if hit == 1 {
+				// First long-poll after advancing past refused rev 5 returns 204 (waiting for rev 6).
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"revision":6,"services":{"billing":{"url":"http://billing:4000","routes":[{"method":"GET","upstream":"/invoices"}]}}}`)
+		case "6":
+			mu.Unlock()
+			cancel()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	reg := metrics.NewRegistry()
+	var (
+		snapMu    sync.Mutex
+		snapshots []*ControlPlaneSnapshot
+	)
+	poller := NewControlPlanePollerWithMetrics(srv.URL, srv.Client(), reg, slog.New(slog.NewTextHandler(io.Discard, nil)), func(s *ControlPlaneSnapshot) {
+		snapMu.Lock()
+		snapshots = append(snapshots, s)
+		snapMu.Unlock()
+	})
+	poller.Run(ctx)
+
+	mu.Lock()
+	gotAfters := append([]string(nil), seenAfters...)
+	gotRev5 := rev5Replies
+	mu.Unlock()
+
+	if gotRev5 != 1 {
+		t.Fatalf("refused rev 5 fetched %d times, want 1 (afters=%v)", gotRev5, gotAfters)
+	}
+	if len(gotAfters) < 3 || gotAfters[0] != "" || gotAfters[1] != "5" || gotAfters[2] != "5" {
+		t.Fatalf("expected cursor to advance to after=5 after refusal, got afters=%v", gotAfters)
+	}
+	snapMu.Lock()
+	if len(snapshots) != 1 || snapshots[0].Revision != 6 {
+		snapMu.Unlock()
+		t.Fatalf("expected only revision 6 snapshot delivered, got %+v", snapshots)
+	}
+	snapMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	reg.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, "operator_config_refused_total 1") {
+		t.Fatalf("expected operator_config_refused_total 1 in metrics:\n%s", body)
+	}
+	if !strings.Contains(body, "operator_config_revision 6") {
+		t.Fatalf("expected operator_config_revision 6 in metrics:\n%s", body)
 	}
 }

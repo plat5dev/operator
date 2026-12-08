@@ -23,7 +23,8 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `AUTHORIZER_MODE` | | Optional override for `authorizer.mode` (`authzen` or `disabled`) |
 | `AUTHORIZER_URL` | | Base URL of OpenID AuthZEN 1.0 PDP. Required when `authorizer.mode` is `authzen` |
 | `AUTHORIZER_TIMEOUT` | `2s` | Positive duration per AuthZEN request |
-| `AUTHORIZER_TOKEN` | | Optional bearer token sent as `Authorization: Bearer <value>` to the AuthZEN PDP |
+| `AUTHORIZER_TOKEN` | | Optional token sent as `Authorization: <AUTHORIZER_AUTH_SCHEME> <value>` to the AuthZEN PDP |
+| `AUTHORIZER_AUTH_SCHEME` | `Bearer` | Authorization scheme prefix for `AUTHORIZER_TOKEN` (any valid RFC 7235 auth-scheme token, e.g. `Bearer` or `basic`) |
 | `IDP_CONFIG_FILE` | | Path to multi-issuer YAML/JSON config (`issuers:` list matching `idp_auth.json`). Mutually exclusive with single-issuer `AUTH_*` env vars |
 | `AUTH_ISSUER`, `AUTH_ALLOWED_AUDIENCES` | | Required when `IDP_CONFIG_FILE` is unset. Wildcard `*` audience is forbidden ([`reference/idp.md`](idp.md)) |
 | `AUTH_JWKS_URI` | | Optional explicit JWKS URL for single-issuer mode (discovered via OIDC/RFC 8414 when omitted) |
@@ -31,6 +32,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `AUTH_OPERATOR_EMAIL_CLAIM` | `email` | Operator email claim for single-issuer mode (`off` disables) |
 | `AUTH_OPERATOR_TRUST_EMAIL_CLAIM` | `false` | Optional boolean (`true`/`false`) for trusting unverified email claims in single-issuer mode |
 | `AUTH_OPERATOR_ALLOWED_TYP` | | Optional comma-separated JWT `typ` header allowlist for single-issuer mode |
+| `JWKS_MAX_STALE_TTL` | `24h` | Maximum age of cached JWKS keys while an IdP is unreachable before verification fails closed (**503**) |
 | `TRUSTED_PROXIES` | empty | Comma-separated IPs/CIDRs whose `X-Forwarded-For` (client IP), `X-Forwarded-Proto` (HSTS), and inbound W3C `traceparent` headers are trusted. Untrusted peers have forwarded and trace headers stripped ([client IP](gateway.md#client-ip)) |
 | `CORS_ALLOWED_ORIGINS` | empty | Comma-separated `scheme://host[:port]`. No wildcard ([CORS](gateway.md#cors)) |
 | `UPSTREAM_TIMEOUT` | `30s` | Default duration until an upstream's response headers. Exceeded → **502** |
@@ -50,7 +52,8 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `WRITER_ROLE` | | Required by `migrate`. The role it grants the writer's rights |
 | `AUDIT_PENDING_TIMEOUT` | `15m` | Duration (`>= 1s`) after which `pending` events are counted as stale by `operator_audit_stale_pending` |
 | `OPERATOR_SIGNING_PUBLIC_KEYS` | | Optional comma-separated `<kid>=<base64url_pubkey>` (or bare `<base64url_pubkey>`) operator-plane public keys verified on public `:5005` routes (`plane=operator`). When verifying on shared Plat5 upstream services, configure alongside customer keys (`UPSTREAM_SIGNING_PUBLIC_KEYS`) |
-| `REQUIRE_UPSTREAM_SIGNATURE` | `false` | `true` requires `OPERATOR_SIGNING_PUBLIC_KEYS` and rejects unsigned or invalidly signed requests on `:5005` with **401** |
+| `UPSTREAM_SIGNING_AUTHORITIES` | | Optional comma-separated list of expected HTTP `Host` authorities (e.g. `operator-audit:5005`) accepted by `X-Plat5-Signature` v2 verification |
+| `REQUIRE_UPSTREAM_SIGNATURE` | `false` | `true` requires `OPERATOR_SIGNING_PUBLIC_KEYS` and rejects missing or invalid signatures on `:5005` with **401**; when `false` with keys configured (staged rollout), any present `X-Plat5-Signature` header is still verified while unsigned requests are allowed |
 
 ## Tests
 

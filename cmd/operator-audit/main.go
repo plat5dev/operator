@@ -3,8 +3,8 @@
 //
 //	operator-audit migrate      as the schema owner: migrations, then the writer's grants
 //	operator-audit serve        as the writer: the internal write/export API and the read route
-//	operator-audit prune        as the schema owner: detach/drop monthly partitions older than cutoff
-//	operator-audit healthcheck  probe http://127.0.0.1:$INTERNAL_PORT/health/live
+//	operator-audit prune                 as the schema owner: detach/drop monthly partitions older than cutoff
+//	operator-audit healthcheck [--live]  probe http://127.0.0.1:$INTERNAL_PORT/health/ready (or /health/live with --live)
 package main
 
 import (
@@ -72,12 +72,16 @@ func run(cmd string, args []string, log *slog.Logger) error {
 
 	switch cmd {
 	case "healthcheck":
-		if len(args) > 0 {
-			return fmt.Errorf("unexpected arguments: %v", args)
+		live, err := httpx.ParseHealthcheckArgs(args)
+		if err != nil {
+			return err
 		}
 		port, err := strconv.Atoi(cfg.InternalPort)
 		if err != nil {
 			return fmt.Errorf("invalid INTERNAL_PORT %q: %w", cfg.InternalPort, err)
+		}
+		if live {
+			return httpx.HealthcheckLive(port)
 		}
 		return httpx.Healthcheck(port)
 
@@ -196,8 +200,9 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 	var verifier *signing.Verifier
 	if len(cfg.OperatorSigningKeys) > 0 {
 		verifier = signing.NewVerifier(signing.VerifierConfig{
-			OperatorKeys:      cfg.OperatorSigningKeys,
-			RequireBodyDigest: true,
+			OperatorKeys:        cfg.OperatorSigningKeys,
+			ExpectedAuthorities: cfg.UpstreamSigningAuthorities,
+			RequireBodyDigest:   true,
 		})
 	}
 
@@ -207,7 +212,7 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 
 	var publicHandler http.Handler = public
 	if verifier != nil && verifier.Enabled() {
-		publicHandler = withUpstreamSignature(publicHandler, verifier, log)
+		publicHandler = withUpstreamSignature(publicHandler, verifier, cfg.RequireUpstreamSignature, log)
 	}
 
 	var draining atomic.Bool
@@ -258,6 +263,7 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 		"version", db.LatestVersion(),
 		"pending_timeout", cfg.PendingTimeout.String(),
 		"upstream_signature_verification", verifier != nil && verifier.Enabled(),
+		"require_upstream_signature", cfg.RequireUpstreamSignature,
 	)
 
 	errc := make(chan error, len(servers))
@@ -299,8 +305,14 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config, pool *pgxpo
 
 // withUpstreamSignature enforces X-Plat5-Signature v2 verification (plane=operator)
 // on public :5005 routes when OPERATOR_SIGNING_PUBLIC_KEYS is configured (S-2).
-func withUpstreamSignature(next http.Handler, verifier *signing.Verifier, log *slog.Logger) http.Handler {
+// When require is false (staged rollout), unsigned requests are allowed while any
+// present X-Plat5-Signature header is still strictly verified.
+func withUpstreamSignature(next http.Handler, verifier *signing.Verifier, require bool, log *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !require && len(r.Header.Values(signing.HeaderName)) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
 		var body []byte
 		if r.Body != nil && r.Body != http.NoBody {
 			var err error

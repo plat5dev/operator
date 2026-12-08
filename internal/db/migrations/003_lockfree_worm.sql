@@ -130,6 +130,7 @@ BEGIN
         DECLARE
             month_start timestamptz := date_trunc('month', p_at);
             now_month   timestamptz := date_trunc('month', now());
+            pruned_at   timestamptz;
             partition_name text := 'audit_events_y' || to_char(month_start, 'YYYY') || 'm' || to_char(month_start, 'MM');
         BEGIN
             IF month_start < now_month - interval '10 years'
@@ -139,6 +140,11 @@ BEGIN
                     USING ERRCODE = '22008';
             END IF;
             PERFORM pg_advisory_xact_lock(1869638768, hashtext(current_schema() || '.partitions'));
+            SELECT pruned_through INTO pruned_at FROM audit_export_state WHERE id = true;
+            IF pruned_at IS NOT NULL AND month_start < date_trunc('month', pruned_at) THEN
+                RAISE EXCEPTION 'occurred_at %% is older than pruned_through %%', p_at, pruned_at
+                    USING ERRCODE = '22008';
+            END IF;
             EXECUTE format(
                 'CREATE TABLE IF NOT EXISTS %I.%%I PARTITION OF %I.audit_events FOR VALUES FROM (%%L) TO (%%L)',
                 partition_name, month_start, month_start + interval '1 month');

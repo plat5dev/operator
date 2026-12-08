@@ -2,6 +2,8 @@ package routes
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +22,17 @@ import (
 )
 
 const maxServicesFeedBytes = 8 << 20
+
+// refusedSnapshotError wraps deterministic snapshot validation refusals carrying
+// the refused revision so ControlPlanePoller can advance its cursor past that
+// revision and wait for rev+1 instead of repeatedly polling the same bad snapshot.
+type refusedSnapshotError struct {
+	revision int64
+	err      error
+}
+
+func (e *refusedSnapshotError) Error() string { return e.err.Error() }
+func (e *refusedSnapshotError) Unwrap() error { return e.err }
 
 // SupportedControlPlaneFeatures lists the control-plane snapshot enforcement features
 // this operator build understands (B-1). Unknown features in required_features cause
@@ -106,7 +119,19 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
-			p.log.Warn("control-plane services feed poll failed", "err", err, "retry_in", backoff.String())
+			var refused *refusedSnapshotError
+			if errors.As(err, &refused) && refused.revision > after {
+				after = refused.revision
+				backoff = time.Second
+				if p.log != nil {
+					p.log.Warn("control-plane services snapshot refused; waiting for newer revision",
+						"revision", refused.revision, "err", err)
+				}
+				continue
+			}
+			if p.log != nil {
+				p.log.Warn("control-plane services feed poll failed", "err", err, "retry_in", backoff.String())
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -132,7 +157,9 @@ func (p *ControlPlanePoller) Run(ctx context.Context) {
 				p.revision.Set(float64(snap.Revision))
 			}
 			p.onSnapshot(snap)
-			p.log.Info("control-plane services snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
+			if p.log != nil {
+				p.log.Info("control-plane services snapshot loaded", "revision", snap.Revision, "services", len(snap.Services))
+			}
 		}
 	}
 }
@@ -194,11 +221,23 @@ func ParseServicesFeed(raw []byte) (*ControlPlaneSnapshot, error) {
 func ParseServicesFeedWithLogger(raw []byte, log *slog.Logger) (*ControlPlaneSnapshot, error) {
 	feed, err := plat5cfg.ParseServicesFeed(raw)
 	if err != nil {
+		var hdr struct {
+			Revision int64 `json:"revision"`
+		}
+		if json.Unmarshal(raw, &hdr) == nil && hdr.Revision > 0 {
+			return nil, &refusedSnapshotError{
+				revision: hdr.Revision,
+				err:      fmt.Errorf("parse services feed: %w", err),
+			}
+		}
 		return nil, fmt.Errorf("parse services feed: %w", err)
 	}
 	if missing := plat5cfg.CheckRequiredFeatures(feed.RequiredFeatures, SupportedControlPlaneFeatures); len(missing) > 0 {
-		return nil, fmt.Errorf("services feed revision %d requires unsupported features: %s",
-			feed.Revision, strings.Join(missing, ", "))
+		return nil, &refusedSnapshotError{
+			revision: feed.Revision,
+			err: fmt.Errorf("services feed revision %d requires unsupported features: %s",
+				feed.Revision, strings.Join(missing, ", ")),
+		}
 	}
 
 	snap := &ControlPlaneSnapshot{
@@ -298,7 +337,10 @@ func ParseServicesFeedWithLogger(raw []byte, log *slog.Logger) (*ControlPlaneSna
 			ds.Routes = append(ds.Routes, byKey[k])
 		}
 		if err := validateAndSortRoutes(ds.Routes); err != nil {
-			return nil, fmt.Errorf("services feed service %q: %w", name, err)
+			return nil, &refusedSnapshotError{
+				revision: feed.Revision,
+				err:      fmt.Errorf("services feed service %q: %w", name, err),
+			}
 		}
 		snap.Services[name] = ds
 	}

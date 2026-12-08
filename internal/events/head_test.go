@@ -166,3 +166,97 @@ func TestHeadFollowRaceWithAdvanceAndReset(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestHeadSyncConcurrentStaleReadDoesNotRegressOrBroadcast(t *testing.T) {
+	t.Run("from zero: Sync(100,1, epoch=0) after Sync(101,2, epoch=0) does not regress or close changed", func(t *testing.T) {
+		h := NewHead()
+
+		// Both concurrent readers observe epoch 0 before reading Postgres.
+		epoch := h.Epoch()
+		if epoch != 0 {
+			t.Fatalf("initial epoch = %d, want 0", epoch)
+		}
+
+		// Reader 2 finishes first with newer cursor (101, 2).
+		h.Sync(cur("tl1", 101, 2), epoch)
+
+		h.mu.Lock()
+		beforeCh := h.changed
+		gotCur, gotGen, gotEpoch := h.cur, h.gen, h.advanceEpoch
+		h.mu.Unlock()
+		if gotCur != cur("tl1", 101, 2) || gotGen != 0 || gotEpoch != 1 {
+			t.Fatalf("after forward Sync: cur=%v gen=%d epoch=%d, want (tl1:101:2) gen=0 epoch=1", gotCur, gotGen, gotEpoch)
+		}
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		woke := make(chan bool, 1)
+		go func() {
+			woke <- h.WaitPast(waitCtx, cur("tl1", 101, 2))
+		}()
+		time.Sleep(10 * time.Millisecond)
+
+		// Reader 1 arrives late with stale (100, 1) taken at epoch 0.
+		h.Sync(cur("tl1", 100, 1), epoch)
+
+		select {
+		case <-beforeCh:
+			t.Fatal("stale Sync falsely closed h.changed")
+		default:
+		}
+		h.mu.Lock()
+		afterCh := h.changed
+		gotCur, gotGen, gotEpoch = h.cur, h.gen, h.advanceEpoch
+		h.mu.Unlock()
+		if afterCh != beforeCh {
+			t.Fatal("stale Sync replaced h.changed channel")
+		}
+		if gotCur != cur("tl1", 101, 2) || gotGen != 0 || gotEpoch != 1 {
+			t.Fatalf("after stale Sync: cur=%v gen=%d epoch=%d, want (tl1:101:2) gen=0 epoch=1", gotCur, gotGen, gotEpoch)
+		}
+		if <-woke {
+			t.Fatal("stale Sync spuriously woke waiter")
+		}
+	})
+
+	t.Run("from initialized head: concurrent Sync advance protects against stale Sync", func(t *testing.T) {
+		h := NewHead()
+		h.Sync(cur("tl1", 99, 0), 0)
+
+		epoch := h.Epoch()
+		h.Sync(cur("tl1", 101, 2), epoch)
+
+		h.mu.Lock()
+		beforeCh := h.changed
+		h.mu.Unlock()
+
+		h.Sync(cur("tl1", 100, 1), epoch)
+
+		select {
+		case <-beforeCh:
+			t.Fatal("stale Sync falsely closed h.changed")
+		default:
+		}
+		h.mu.Lock()
+		gotCur, gotGen := h.cur, h.gen
+		h.mu.Unlock()
+		if gotCur != cur("tl1", 101, 2) || gotGen != 0 {
+			t.Fatalf("after stale Sync: cur=%v gen=%d, want (tl1:101:2) gen=0", gotCur, gotGen)
+		}
+
+		// A fresh read taken with the updated epoch observing a real backward reset still bumps gen and broadcasts.
+		freshEpoch := h.Epoch()
+		h.Sync(cur("tl1", 100, 1), freshEpoch)
+		select {
+		case <-beforeCh:
+		default:
+			t.Fatal("real backward reset Sync did not close h.changed")
+		}
+		h.mu.Lock()
+		gotCur, gotGen = h.cur, h.gen
+		h.mu.Unlock()
+		if gotCur != cur("tl1", 100, 1) || gotGen != 1 {
+			t.Fatalf("after real backward reset: cur=%v gen=%d, want (tl1:100:1) gen=1", gotCur, gotGen)
+		}
+	})
+}

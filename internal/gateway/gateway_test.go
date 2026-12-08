@@ -346,8 +346,8 @@ func TestForward(t *testing.T) {
 		t.Fatalf("status %d body %q", w.Code, w.Body)
 	}
 	id := w.Header().Get("X-Request-ID")
-	if got := w.Header().Values("X-Request-ID"); len(got) != 1 || id != "client-id.1" {
-		t.Fatalf("response X-Request-ID = %v, want [client-id.1]", got)
+	if got := w.Header().Values("X-Request-ID"); len(got) != 1 || id == "client-id.1" || !generatedID.MatchString(id) {
+		t.Fatalf("response X-Request-ID = %v, want 1 fresh generated id (not client-id.1)", got)
 	}
 	if w.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatal("upstream CORS header leaked")
@@ -367,8 +367,8 @@ func TestForward(t *testing.T) {
 	}
 
 	s := up.seen()
-	if s.Path != "/nodes/%30"+projectID[1:] {
-		t.Fatalf("upstream path = %q", s.Path)
+	if s.Path != "/nodes/"+projectID {
+		t.Fatalf("upstream path = %q, want /nodes/%s", s.Path, projectID)
 	}
 	if s.Query != "limit=5&x=%2F" {
 		t.Fatalf("upstream query = %q", s.Query)
@@ -434,12 +434,12 @@ func checkPlat5(t *testing.T, h http.Header, want map[string]string) {
 
 func TestActingAsMember(t *testing.T) {
 	cases := []struct {
-		name, path, member string
-		want               map[string]string
+		name, path, wantPath, member string
+		want                         map[string]string
 	}{
-		{"user", "/nodes/" + orgID + "/children/project", danaID,
+		{"user", "/nodes/" + orgID + "/children/project", "/nodes/" + orgID + "/children/project", danaID,
 			map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Member-Id": danaID}},
-		{"service account, escaped path", "/nodes/%30" + costCenterID[1:] + "/children/x%20y", ciID,
+		{"service account, escaped path", "/nodes/%30" + costCenterID[1:] + "/children/x%20y", "/nodes/" + costCenterID + "/children/x%20y", ciID,
 			map[string]string{"X-Plat5-Organization-Id": orgID, "X-Plat5-Project-Id": projectID, "X-Plat5-Cost-Center-Id": costCenterID,
 				"X-Plat5-Member-Id": ciID}},
 	}
@@ -456,8 +456,8 @@ func TestActingAsMember(t *testing.T) {
 				t.Fatalf("status %d: %s", w.Code, w.Body)
 			}
 			s := up.seen()
-			if s.Path != c.path || s.Query != "q=1" {
-				t.Fatalf("upstream %s?%s", s.Path, s.Query)
+			if s.Path != c.wantPath || s.Query != "q=1" {
+				t.Fatalf("upstream %s?%s, want %s?q=1", s.Path, s.Query, c.wantPath)
 			}
 			c.want["X-Plat5-Operator-Id"] = "op_1"
 			checkPlat5(t, s.Header, c.want)
@@ -567,23 +567,23 @@ func TestKindHeader(t *testing.T) {
 
 var generatedID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-func TestRequestIDPreservedOrGenerated(t *testing.T) {
+func TestRequestIDAlwaysGenerated(t *testing.T) {
 	up := newUpstream(t, nil)
-	h, _ := setup(t, up.srv.URL, fakeAuth{}, 0)
-	// Valid client X-Request-ID is preserved end-to-end.
-	w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good", "X-Request-ID": "client-id.1"})
-	if id := w.Header().Get("X-Request-ID"); id != "client-id.1" || up.seen().Header.Get("X-Request-ID") != "client-id.1" {
-		t.Fatalf("valid client id not preserved: resp=%q upstream=%q", id, up.seen().Header.Get("X-Request-ID"))
-	}
-	// Missing or invalid client X-Request-ID generates a fresh 32-hex ID.
+	rec := &recordingAudit{}
+	h, _ := setupWith(t, up.srv.URL, fakeAuth{}, 0, rec, nil)
+	// Client-chosen X-Request-ID (valid, repeated, empty, or invalid) is always
+	// ignored in favor of a fresh server-generated 32-hex ID.
 	seen := map[string]bool{}
-	for _, client := range []string{"", "bad id\n", strings.Repeat("x", 129)} {
+	for _, client := range []string{"client-id.1", "client-id.1", "", "bad id\n", strings.Repeat("x", 129)} {
 		w := do(h, "GET", "/services/identity/nodes", map[string]string{"Authorization": "Bearer good", "X-Request-ID": client})
 		id := w.Header().Get("X-Request-ID")
-		if !generatedID.MatchString(id) || seen[id] || up.seen().Header.Get("X-Request-ID") != id {
+		if id == "client-id.1" || !generatedID.MatchString(id) || seen[id] || up.seen().Header.Get("X-Request-ID") != id {
 			t.Fatalf("client %q: id = %q, upstream %q", client, id, up.seen().Header.Get("X-Request-ID"))
 		}
 		seen[id] = true
+	}
+	if rec.count() != 5 {
+		t.Fatalf("expected 5 distinct audited intents despite repeated client X-Request-ID, got %d", rec.count())
 	}
 }
 

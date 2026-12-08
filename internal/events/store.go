@@ -448,49 +448,50 @@ func (s *Store) List(ctx context.Context, f Filter) (out []*Event, hasMore bool,
 	return out, hasMore, nil
 }
 
-// ExportStatus returns the current universally visible export head and pruning
-// watermark in one consistent Postgres snapshot (O4-1, P4-1, B-2).
-func (s *Store) ExportStatus(ctx context.Context) (st ExportStatus, err error) {
-	start := time.Now()
-	defer func() { s.observeDB("export_status", start, err) }()
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
 
-	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
-	defer cancel()
-
-	var timeline string
+func readExportStatus(ctx context.Context, q rowQuerier) (ExportStatus, string, error) {
+	var timeline, xminStr string
 	var headXidStr, prunedXidStr string
 	var headSeq, prunedSeq int64
 	var prunedThrough *time.Time
-	err = s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
+		WITH snap AS (
+			SELECT pg_snapshot_xmin(pg_current_snapshot()) AS xmin
+		)
 		SELECT
 			s.timeline_id,
+			snap.xmin::text,
 			COALESCE(head.finalized_xid::text, '0'),
 			COALESCE(head.finalized_seq, 0),
 			s.pruned_through,
 			COALESCE(s.pruned_xid::text, '0'),
 			COALESCE(s.pruned_seq, 0)
-		FROM audit_export_state s
+		FROM snap
+		CROSS JOIN audit_export_state s
 		LEFT JOIN LATERAL (
 			SELECT idx.finalized_xid, idx.finalized_seq
 			FROM audit_export_index idx
-			WHERE idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+			WHERE idx.finalized_xid < snap.xmin
 			ORDER BY idx.finalized_xid DESC, idx.finalized_seq DESC
 			LIMIT 1
 		) head ON true
 		WHERE s.id = true
-	`).Scan(&timeline, &headXidStr, &headSeq, &prunedThrough, &prunedXidStr, &prunedSeq)
+	`).Scan(&timeline, &xminStr, &headXidStr, &headSeq, &prunedThrough, &prunedXidStr, &prunedSeq)
 	if err != nil {
-		return ExportStatus{}, fmt.Errorf("export status: %w", err)
+		return ExportStatus{}, "", fmt.Errorf("export status: %w", err)
 	}
 	headXid, err := strconv.ParseUint(headXidStr, 10, 64)
 	if err != nil {
-		return ExportStatus{}, fmt.Errorf("parse head finalized_xid %q: %w", headXidStr, err)
+		return ExportStatus{}, "", fmt.Errorf("parse head finalized_xid %q: %w", headXidStr, err)
 	}
 	prunedXid, err := strconv.ParseUint(prunedXidStr, 10, 64)
 	if err != nil {
-		return ExportStatus{}, fmt.Errorf("parse pruned_xid %q: %w", prunedXidStr, err)
+		return ExportStatus{}, "", fmt.Errorf("parse pruned_xid %q: %w", prunedXidStr, err)
 	}
-	st = ExportStatus{
+	st := ExportStatus{
 		Head:          Cursor{Timeline: timeline, Xid: headXid, Seq: headSeq},
 		PrunedThrough: prunedThrough,
 	}
@@ -500,7 +501,20 @@ func (s *Store) ExportStatus(ctx context.Context) (st ExportStatus, err error) {
 			st.Head = st.PrunedCursor
 		}
 	}
-	return st, nil
+	return st, xminStr, nil
+}
+
+// ExportStatus returns the current universally visible export head and pruning
+// watermark in one consistent Postgres snapshot (O4-1, P4-1, B-2).
+func (s *Store) ExportStatus(ctx context.Context) (st ExportStatus, err error) {
+	start := time.Now()
+	defer func() { s.observeDB("export_status", start, err) }()
+
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	st, _, err = readExportStatus(ctx, s.pool)
+	return st, err
 }
 
 // ExportHead returns the newest committed and universally visible export cursor.
@@ -512,61 +526,233 @@ func (s *Store) ExportHead(ctx context.Context) (Cursor, error) {
 	return st.Head, nil
 }
 
-// Export returns one page of universally visible finalized events past after,
-// ascending by (finalized_xid, finalized_seq), for deployment-wide SIEM / WORM
-// archival (GET /internal/events — O4-1, P4-1).
-func (s *Store) Export(ctx context.Context, after Cursor, limit int) (out []*Event, hasMore bool, err error) {
+// ExportPage reads both the export status (timeline, head, pruning watermark) and
+// one page of universally visible finalized events past after inside a single
+// REPEATABLE READ READ ONLY transaction so concurrent pruning cannot split status
+// validation from event reads (W1.6b).
+func (s *Store) ExportPage(ctx context.Context, after Cursor, limit int) (res ExportPageResult, err error) {
 	start := time.Now()
-	defer func() { s.observeDB("export_events", start, err) }()
+	defer func() { s.observeDB("export_page", start, err) }()
 
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return ExportPageResult{}, fmt.Errorf("export page begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	st, xminStr, err := readExportStatus(ctx, tx)
+	if err != nil {
+		return ExportPageResult{}, err
+	}
+	res.Status = st
+
+	// Skip scanning events when the cursor fails timeline/ahead/pruned validation
+	// against this snapshot, is already caught up, or no finalized events exist.
+	if !after.IsZero() {
+		if after.Timeline != st.Head.Timeline ||
+			after.Compare(st.Head) >= 0 ||
+			(!st.PrunedCursor.IsZero() && after.Compare(st.PrunedCursor) < 0) {
+			if err := tx.Commit(ctx); err != nil {
+				return ExportPageResult{}, fmt.Errorf("export page commit: %w", err)
+			}
+			return res, nil
+		}
+	} else if st.Head.Xid == 0 && st.Head.Seq == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return ExportPageResult{}, fmt.Errorf("export page commit: %w", err)
+		}
+		return res, nil
+	}
+
 	var rows pgx.Rows
 	if after.IsZero() {
-		rows, err = s.pool.Query(ctx, `
-			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
+		rows, err = tx.Query(ctx, `
+			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, idx.occurred_at, `+eventColumns+`
 			FROM audit_export_state s
 			JOIN audit_export_index idx ON true
-			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+			LEFT JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
 			WHERE s.id = true
-			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
+			  AND idx.finalized_xid < $1::xid8
 			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
-			LIMIT $1
-		`, limit+1)
+			LIMIT $2
+		`, xminStr, limit+1)
 	} else {
-		rows, err = s.pool.Query(ctx, `
-			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, `+eventColumns+`
+		rows, err = tx.Query(ctx, `
+			SELECT s.timeline_id, idx.finalized_xid::text, idx.finalized_seq, idx.occurred_at, `+eventColumns+`
 			FROM audit_export_state s
 			JOIN audit_export_index idx ON true
-			JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
+			LEFT JOIN audit_events e ON e.id = idx.event_id AND e.occurred_at = idx.occurred_at
 			WHERE s.id = true
-			  AND idx.finalized_xid < pg_snapshot_xmin(pg_current_snapshot())
-			  AND (idx.finalized_xid, idx.finalized_seq) > ($1::xid8, $2::bigint)
+			  AND idx.finalized_xid < $1::xid8
+			  AND (idx.finalized_xid, idx.finalized_seq) > ($2::xid8, $3::bigint)
 			ORDER BY idx.finalized_xid ASC, idx.finalized_seq ASC
-			LIMIT $3
-		`, strconv.FormatUint(after.Xid, 10), after.Seq, limit+1)
+			LIMIT $4
+		`, xminStr, strconv.FormatUint(after.Xid, 10), after.Seq, limit+1)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("export events: %w", err)
+		return ExportPageResult{}, fmt.Errorf("export events: %w", err)
 	}
 	defer rows.Close()
 
+	var scanned []exportRow
 	for rows.Next() {
-		e, scanErr := scanEventRow(rows, true)
+		row, scanErr := scanExportRow(rows)
 		if scanErr != nil {
-			return nil, false, fmt.Errorf("export events: %w", scanErr)
+			return ExportPageResult{}, fmt.Errorf("export events: %w", scanErr)
 		}
-		out = append(out, e)
+		scanned = append(scanned, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("export events: %w", err)
+		return ExportPageResult{}, fmt.Errorf("export events: %w", err)
 	}
-	hasMore = len(out) > limit
-	if hasMore {
-		out = out[:limit]
+	res = finalizeExportPage(st, scanned, limit)
+	if err := tx.Commit(ctx); err != nil {
+		return ExportPageResult{}, fmt.Errorf("export page commit: %w", err)
 	}
-	return out, hasMore, nil
+	return res, nil
+}
+
+type exportRow struct {
+	cursor        Cursor
+	idxOccurredAt time.Time
+	event         *Event // nil when LEFT JOIN audit_events matched no row (detached/dropped partition)
+}
+
+// finalizeExportPage fails closed if any universally visible index row past after
+// has a missing audit_events row (e.id IS NULL during concurrent Prune detach) or
+// predates pruned_through, raising Status.PrunedCursor so Handler.Export responds
+// 409 CURSOR_AHEAD (reason=pruned) instead of silently skipping pruned events.
+func finalizeExportPage(st ExportStatus, scanned []exportRow, limit int) ExportPageResult {
+	res := ExportPageResult{Status: st}
+	var prunedCursor Cursor
+	for _, row := range scanned {
+		if row.event == nil || (st.PrunedThrough != nil && row.idxOccurredAt.Before(*st.PrunedThrough)) {
+			if prunedCursor.IsZero() || row.cursor.Compare(prunedCursor) > 0 {
+				prunedCursor = row.cursor
+			}
+			continue
+		}
+		if prunedCursor.IsZero() {
+			res.Events = append(res.Events, row.event)
+		}
+	}
+	if !prunedCursor.IsZero() {
+		if res.Status.PrunedCursor.IsZero() || prunedCursor.Compare(res.Status.PrunedCursor) > 0 {
+			res.Status.PrunedCursor = prunedCursor
+		}
+		if res.Status.PrunedCursor.Compare(res.Status.Head) > 0 {
+			res.Status.Head = res.Status.PrunedCursor
+		}
+		res.Events = nil
+		res.HasMore = false
+		return res
+	}
+	if len(res.Events) > limit {
+		res.HasMore = true
+		res.Events = res.Events[:limit]
+	}
+	return res
+}
+
+func scanExportRow(row pgx.Row) (exportRow, error) {
+	var timeline, xidStr string
+	var seq int64
+	var idxOccurredAt time.Time
+
+	var (
+		id, requestID, actorIssuer, actorOperatorID *string
+		occurredAt                                  *time.Time
+		actorEmail, actorClientID                   *string
+		actingAs, memberType                        *string
+		reason, rootID, service, method, route      *string
+		path, ip, userAgent, outcome, createdID     *string
+		status                                      *int
+		responseBytes                               *int64
+		params, nodes, details                      []byte
+	)
+
+	if err := row.Scan(
+		&timeline, &xidStr, &seq, &idxOccurredAt,
+		&id, &occurredAt, &requestID, &actorIssuer, &actorOperatorID,
+		&actorEmail, &actorClientID, &actingAs, &memberType, &reason, &rootID, &nodes, &service, &method,
+		&route, &params, &path, &ip, &userAgent, &outcome, &status, &responseBytes, &details,
+		&createdID,
+	); err != nil {
+		return exportRow{}, err
+	}
+	xid, err := strconv.ParseUint(xidStr, 10, 64)
+	if err != nil {
+		return exportRow{}, fmt.Errorf("finalized_xid %q: %w", xidStr, err)
+	}
+	cur := Cursor{Timeline: timeline, Xid: xid, Seq: seq}
+	out := exportRow{
+		cursor:        cur,
+		idxOccurredAt: idxOccurredAt.UTC(),
+	}
+	if id == nil {
+		return out, nil
+	}
+	if occurredAt == nil || requestID == nil || actorIssuer == nil || actorOperatorID == nil ||
+		method == nil || ip == nil || outcome == nil {
+		return exportRow{}, fmt.Errorf("incomplete audit_events row for %s", *id)
+	}
+	e := Event{
+		ID:           *id,
+		ExportCursor: cur,
+		Intent: Intent{
+			RequestID:  *requestID,
+			OccurredAt: occurredAt.UTC(),
+			Actor: Actor{
+				Issuer:     *actorIssuer,
+				OperatorID: *actorOperatorID,
+				Email:      actorEmail,
+				ClientID:   actorClientID,
+			},
+			Reason:        reason,
+			RootID:        rootID,
+			Service:       service,
+			Method:        *method,
+			Route:         route,
+			Path:          path,
+			IP:            *ip,
+			UserAgent:     userAgent,
+			Outcome:       *outcome,
+			Status:        status,
+			ResponseBytes: responseBytes,
+			CreatedID:     createdID,
+		},
+	}
+	if err := json.Unmarshal(params, &e.Params); err != nil {
+		return exportRow{}, fmt.Errorf("params: %w", err)
+	}
+	if err := json.Unmarshal(nodes, &e.Nodes); err != nil {
+		return exportRow{}, fmt.Errorf("nodes: %w", err)
+	}
+	if actingAs != nil && memberType != nil {
+		e.ActingAs = &ActingAs{MemberID: *actingAs, Type: *memberType}
+	}
+	if details != nil {
+		e.Details = json.RawMessage(details)
+	}
+	out.event = &e
+	return out, nil
+}
+
+// Export returns one page of universally visible finalized events past after,
+// ascending by (finalized_xid, finalized_seq), for deployment-wide SIEM / WORM
+// archival (GET /internal/events — O4-1, P4-1).
+func (s *Store) Export(ctx context.Context, after Cursor, limit int) ([]*Event, bool, error) {
+	page, err := s.ExportPage(ctx, after, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	return page.Events, page.HasMore, nil
 }
 
 func scanEventRow(row pgx.Row, withExportCursor bool) (*Event, error) {

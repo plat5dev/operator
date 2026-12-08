@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -64,6 +66,33 @@ func TestMigrateAndRoles(t *testing.T) {
 		t.Fatalf("owner must be refused: %v", err)
 	}
 
+	// Verify 004_hardening: LatestVersion, dead audit_events_finalized_seq removed,
+	// and audit_export_index_occurred_at covers (occurred_at, finalized_xid DESC, finalized_seq DESC).
+	if got := db.LatestVersion(); got != "004_hardening" {
+		t.Fatalf("LatestVersion() = %q, want 004_hardening", got)
+	}
+	var deadIdxExists bool
+	if err := owner.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'audit' AND indexname = 'audit_events_finalized_seq')
+	`).Scan(&deadIdxExists); err != nil {
+		t.Fatal(err)
+	}
+	if deadIdxExists {
+		t.Fatal("dead index audit_events_finalized_seq must be dropped by 004_hardening")
+	}
+	var exportIdxDef string
+	if err := owner.QueryRow(ctx, `
+		SELECT indexdef FROM pg_indexes
+		WHERE schemaname = 'audit' AND tablename = 'audit_export_index' AND indexname = 'audit_export_index_occurred_at'
+	`).Scan(&exportIdxDef); err != nil {
+		t.Fatalf("audit_export_index_occurred_at missing: %v", err)
+	}
+	for _, want := range []string{"occurred_at", "finalized_xid desc", "finalized_seq desc"} {
+		if !strings.Contains(strings.ToLower(exportIdxDef), want) {
+			t.Errorf("audit_export_index_occurred_at definition %q missing %q", exportIdxDef, want)
+		}
+	}
+
 	var me string
 	_ = owner.QueryRow(ctx, "SELECT current_user").Scan(&me)
 	if err := db.Migrate(ctx, owner, me); err == nil {
@@ -74,6 +103,28 @@ func TestMigrateAndRoles(t *testing.T) {
 	at := time.Now()
 	if _, err := writer.Exec(ctx, `SELECT ensure_partition($1)`, at); err != nil {
 		t.Fatal(err)
+	}
+	// Newly created partition must not inherit dropped audit_events_finalized_seq,
+	// and outcome CHECK constraint must reject unknown outcome values.
+	partName := fmt.Sprintf("audit_events_y%04dm%02d", at.UTC().Year(), at.UTC().Month())
+	var partDeadIdx bool
+	if err := owner.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = 'audit' AND tablename = $1 AND indexdef LIKE '%finalized_seq%'
+		)
+	`, partName).Scan(&partDeadIdx); err != nil {
+		t.Fatal(err)
+	}
+	if partDeadIdx {
+		t.Fatalf("new partition %s unexpectedly inherited dead finalized_seq index", partName)
+	}
+	_, badOutcomeErr := writer.Exec(ctx, `INSERT INTO audit_events (id, occurred_at, request_id, actor_issuer,
+		actor_operator_id, service, method, route, ip, outcome) VALUES ('01ja2z6q3y8d5v2k9n4r7t1w0z', $1, 'r-bad-outcome', 'i', 'o',
+		'identity', 'GET', '/nodes', '10.0.0.1', 'bogus')`, at)
+	var badOutcomePgErr *pgconn.PgError
+	if !errors.As(badOutcomeErr, &badOutcomePgErr) || badOutcomePgErr.Code != "23514" {
+		t.Fatalf("invalid outcome must fail CHECK with SQLSTATE 23514, got %v", badOutcomeErr)
 	}
 	if _, err := writer.Exec(ctx, `INSERT INTO audit_events (id, occurred_at, request_id, actor_issuer,
 		actor_operator_id, service, method, route, ip) VALUES ('01ja2z6q3y8d5v2k9n4r7t1w0x', $1, 'r1', 'i', 'o',
@@ -157,6 +208,16 @@ func TestMigrateAndRoles(t *testing.T) {
 	if _, err := owner.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '999_future_test'`); err != nil {
 		t.Fatal(err)
 	}
+	// Divergent history (unknown version <= latest) must fail closed even when strict=false.
+	if _, err := owner.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ('000_divergent_test')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MigrateWithOptions(ctx, owner, d.WriterRole, false, nil); err == nil {
+		t.Fatal("divergent migration older than binary latest must fail closed")
+	}
+	if _, err := owner.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '000_divergent_test'`); err != nil {
+		t.Fatal(err)
+	}
 
 	// Prune must be refused for the writer role, and work for the owner role (recording pruned_through watermark).
 	if _, err := db.Prune(ctx, writer, time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC), true); err == nil {
@@ -177,6 +238,68 @@ func TestMigrateAndRoles(t *testing.T) {
 	if err := writer.QueryRow(ctx, `SELECT pruned_through FROM audit_export_state WHERE id = true`).Scan(&prunedThrough); err != nil ||
 		prunedThrough == nil || !prunedThrough.UTC().Equal(time.Date(2025, 11, 1, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("pruned_through = %v, err = %v", prunedThrough, err)
+	}
+
+	// Pruned partitions must not be resurrected by ensure_partition (SQLSTATE 22008).
+	_, err = writer.Exec(ctx, `SELECT ensure_partition($1)`, time.Date(2025, 10, 15, 0, 0, 0, 0, time.UTC))
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22008" {
+		t.Fatalf("ensure_partition on pruned month = %v, want SQLSTATE 22008", err)
+	}
+	var resurrected *string
+	if err := owner.QueryRow(ctx, `SELECT to_regclass('audit.audit_events_y2025m10')::text`).Scan(&resurrected); err != nil || resurrected != nil {
+		t.Fatalf("pruned partition resurrected: %v, err=%v", resurrected, err)
+	}
+	// Months at or after pruned_through remain creatable.
+	if _, err := writer.Exec(ctx, `SELECT ensure_partition($1)`, time.Date(2025, 11, 15, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("ensure_partition at pruned_through: %v", err)
+	}
+
+	// Re-entrancy: a partition left in inhdetachpending from a canceled DETACH CONCURRENTLY
+	// is completed cleanly via DETACH PARTITION ... FINALIZE on the next Prune call.
+	blockerTx, err := writer.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := blockerTx.QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&cnt); err != nil {
+		_ = blockerTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	// Use server-side statement_timeout so Postgres deterministically cancels
+	// DETACH CONCURRENTLY in Phase 2 before blockerTx rolls back, leaving
+	// inhdetachpending=true with no dangling backend racing Prune.
+	detachConn, err := owner.Acquire(ctx)
+	if err != nil {
+		_ = blockerTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := detachConn.Exec(ctx, `SET statement_timeout = '100ms'`); err != nil {
+		detachConn.Release()
+		_ = blockerTx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	_, _ = detachConn.Exec(ctx, `ALTER TABLE audit.audit_events DETACH PARTITION audit.audit_events_y2025m11 CONCURRENTLY`)
+	_, _ = detachConn.Exec(ctx, `RESET statement_timeout`)
+	detachConn.Release()
+	_ = blockerTx.Rollback(ctx)
+
+	var detachPending bool
+	if err := owner.QueryRow(ctx, `
+		SELECT i.inhdetachpending
+		FROM pg_inherits i
+		JOIN pg_class c ON c.oid = i.inhrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'audit' AND c.relname = 'audit_events_y2025m11'
+	`).Scan(&detachPending); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("check inhdetachpending: %v", err)
+	}
+	if !detachPending {
+		t.Fatalf("expected audit_events_y2025m11 to be in inhdetachpending state")
+	}
+	dropped, err = db.Prune(ctx, owner, time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC), false)
+	if err != nil || len(dropped) != 1 || dropped[0] != "audit_events_y2025m11" {
+		t.Fatalf("prune inhdetachpending/detached recovery: dropped=%v err=%v", dropped, err)
 	}
 }
 
@@ -208,5 +331,94 @@ func TestUnavailable(t *testing.T) {
 				t.Fatalf("Unavailable(%v) = %v, want %v", c.err, got, c.want)
 			}
 		})
+	}
+}
+
+func TestCheckVersionHistoryRollbackAndDivergence(t *testing.T) {
+	known := []string{"001_init", "002_export", "003_lockfree_worm"}
+
+	// Same state -> ok, not ahead.
+	ahead, err := db.CheckVersionHistory([]string{"001_init", "002_export", "003_lockfree_worm"}, known, false)
+	if err != nil || len(ahead) != 0 {
+		t.Fatalf("same state: ahead=%v err=%v", ahead, err)
+	}
+
+	// Partial known migrations applied (upgrade pending) -> ok, not ahead.
+	ahead, err = db.CheckVersionHistory([]string{"001_init"}, known, false)
+	if err != nil || len(ahead) != 0 {
+		t.Fatalf("partial known: ahead=%v err=%v", ahead, err)
+	}
+
+	// Cleanly ahead (N+1 -> N rollback) -> returns ahead versions, nil error.
+	ahead, err = db.CheckVersionHistory([]string{"001_init", "002_export", "003_lockfree_worm", "004_future"}, known, false)
+	if err != nil || len(ahead) != 1 || ahead[0] != "004_future" {
+		t.Fatalf("rollback N+1->N: ahead=%v err=%v", ahead, err)
+	}
+
+	// Strict mode rejects unknown future versions.
+	if _, err := db.CheckVersionHistory([]string{"001_init", "002_export", "003_lockfree_worm", "004_future"}, known, true); err == nil {
+		t.Fatal("expected strict mode error when DB is ahead")
+	}
+
+	// Divergent unknown version older than binary latest -> fails closed even when strict=false.
+	if _, err := db.CheckVersionHistory([]string{"001_init", "001b_branch", "002_export", "003_lockfree_worm"}, known, false); err == nil {
+		t.Fatal("expected error for divergent migration older than latest")
+	}
+
+	// Divergent unknown version older than latest without all known applied -> fails closed.
+	if _, err := db.CheckVersionHistory([]string{"001_init", "002_other"}, known, false); err == nil {
+		t.Fatal("expected error for divergent migration")
+	}
+
+	// Missing known migration while carrying ahead migration -> fails closed.
+	if _, err := db.CheckVersionHistory([]string{"001_init", "002_export", "004_future"}, known, false); err == nil {
+		t.Fatal("expected error when known migration is missing alongside ahead version")
+	}
+}
+
+func TestIsNoTransaction(t *testing.T) {
+	if !db.IsNoTransaction("-- no-transaction\nCREATE INDEX CONCURRENTLY idx ON t(a);") {
+		t.Fatal("expected -- no-transaction on first line to be detected")
+	}
+	if !db.IsNoTransaction("\n\r\n   \n  -- NO-TRANSACTION  \nCREATE INDEX CONCURRENTLY idx ON t(a);") {
+		t.Fatal("expected leading blank lines and case-insensitive directive to be detected")
+	}
+	if db.IsNoTransaction("-- some other comment\n-- no-transaction\nCREATE INDEX CONCURRENTLY idx ON t(a);") {
+		t.Fatal("directive after non-blank comment must not trigger no-transaction")
+	}
+	if db.IsNoTransaction("CREATE TABLE t (id int);\n-- no-transaction") {
+		t.Fatal("directive after SQL statement must not trigger no-transaction")
+	}
+	if db.IsNoTransaction("\n  \n") {
+		t.Fatal("blank SQL must not trigger no-transaction")
+	}
+}
+
+func TestMigration004BuildsIndexBeforeDrops(t *testing.T) {
+	raw, err := os.ReadFile("migrations/004_hardening.sql")
+	if err != nil {
+		t.Fatalf("read 004_hardening.sql: %v", err)
+	}
+	// Strip SQL line comments so assertions inspect executable statements only.
+	var stmts []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		stmts = append(stmts, trimmed)
+	}
+	sqlText := strings.ToUpper(strings.Join(stmts, "\n"))
+	createPos := strings.Index(sqlText, "CREATE INDEX")
+	dropPos := strings.Index(sqlText, "DROP INDEX")
+	renamePos := strings.Index(sqlText, "RENAME TO AUDIT_EXPORT_INDEX_OCCURRED_AT")
+	if createPos < 0 || dropPos < 0 || renamePos < 0 {
+		t.Fatalf("004_hardening.sql missing expected DDL statements:\n%s", sqlText)
+	}
+	if createPos > dropPos {
+		t.Fatalf("004_hardening.sql must CREATE covering index before any DROP INDEX to avoid holding ACCESS EXCLUSIVE across the index build:\n%s", sqlText)
+	}
+	if renamePos < dropPos {
+		t.Fatalf("004_hardening.sql must DROP old index before RENAME TO audit_export_index_occurred_at:\n%s", sqlText)
 	}
 }

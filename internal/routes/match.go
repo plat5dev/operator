@@ -236,6 +236,23 @@ func Segments(escaped string) ([]string, error) {
 	return out, nil
 }
 
+// CanonicalPath reconstructs an escaped URL path canonically from validated
+// decoded path segments by joining "/" + url.PathEscape(seg) per segment (or
+// "/" when empty). RFC 3986 unreserved characters (such as ASCII letters and
+// digits, e.g. %61 -> 'a') are emitted unencoded so AuthZEN, audit, and
+// upstream forwarding all observe the identical canonical path.
+func CanonicalPath(segs []string) string {
+	if len(segs) == 0 {
+		return "/"
+	}
+	var b strings.Builder
+	for _, seg := range segs {
+		b.WriteByte('/')
+		b.WriteString(url.PathEscape(seg))
+	}
+	return b.String()
+}
+
 func validateEscapedSegment(s string) error {
 	for i := 0; i < len(s); i++ {
 		c := s[i]

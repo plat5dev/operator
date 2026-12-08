@@ -751,3 +751,211 @@ func TestDiscoverRejectsInvalidIssuerTrailingQueryAndFragment(t *testing.T) {
 		})
 	}
 }
+
+func TestJWKSMaxStaleTTLFailsClosedAndRecovers(t *testing.T) {
+	kA := rsaKey(t, "kA")
+	kB := ecKey(t, "kB")
+	idpA := newIDP(t, kA)
+	idpB := newIDP(t, kB)
+
+	clock := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	v := NewMulti([]IssuerConfig{
+		{Name: "a", Issuer: "https://a.test", JWKSURI: idpA.srv.URL, Audiences: []string{"op-a"}},
+		{Name: "b", Issuer: "https://b.test", JWKSURI: idpB.srv.URL, Audiences: []string{"op-b"}},
+	}, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	v.now = func() time.Time { return clock }
+	v.SetMaxStaleTTL(time.Hour)
+
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	if !v.Ready() {
+		t.Fatal("expected Ready() after initial refresh")
+	}
+
+	makeTok := func(iss, aud string, key jose.JSONWebKey, alg jose.SignatureAlgorithm) string {
+		return "Bearer " + sign(t, key, alg, jwt.Claims{
+			Issuer:   iss,
+			Subject:  "op_1",
+			Audience: jwt.Audience{aud},
+			Expiry:   jwt.NewNumericDate(clock.Add(2 * time.Hour)),
+			IssuedAt: jwt.NewNumericDate(clock),
+		})
+	}
+
+	// Make issuer B unreachable while issuer A stays healthy.
+	idpB.status = http.StatusInternalServerError
+
+	// Advance 59m (within 1h TTL) and refresh: A refreshes, B keeps cached keys (still fresh).
+	clock = clock.Add(59 * time.Minute)
+	if err := v.Refresh(context.Background()); err == nil {
+		t.Fatal("expected refresh error for down issuer B")
+	}
+	if !v.Ready() {
+		t.Fatal("expected Ready() true while B is still within max-stale TTL")
+	}
+	if _, err := v.Verify(context.Background(), makeTok("https://b.test", "op-b", kB, jose.ES256)); err != nil {
+		t.Fatalf("issuer B within stale TTL: %v", err)
+	}
+
+	// Advance another 2m (61m since B's last refresh -> past 1h TTL; 2m since A's refresh -> fresh).
+	clock = clock.Add(2 * time.Minute)
+	if v.Ready() {
+		t.Fatal("expected Ready() false once issuer B exceeds max-stale TTL")
+	}
+	// Stale issuer B must fail closed with ErrNoKeys.
+	if _, err := v.Verify(context.Background(), makeTok("https://b.test", "op-b", kB, jose.ES256)); !errors.Is(err, ErrNoKeys) {
+		t.Fatalf("stale issuer B err = %v, want ErrNoKeys", err)
+	}
+	// Fresh issuer A continues verifying normally (per-issuer isolation).
+	if _, err := v.Verify(context.Background(), makeTok("https://a.test", "op-a", kA, jose.RS256)); err != nil {
+		t.Fatalf("fresh issuer A err = %v", err)
+	}
+
+	// Recovery: bring issuer B back up and refresh -> Ready() and Verify() succeed again.
+	idpB.status = http.StatusOK
+	if err := v.Refresh(context.Background()); err != nil {
+		t.Fatalf("recovery refresh: %v", err)
+	}
+	if !v.Ready() {
+		t.Fatal("expected Ready() true after recovery refresh")
+	}
+	if _, err := v.Verify(context.Background(), makeTok("https://b.test", "op-b", kB, jose.ES256)); err != nil {
+		t.Fatalf("recovered issuer B err = %v", err)
+	}
+}
+
+type authRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f authRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestJWKSRefreshIntervalClampingAndFailureBackoff(t *testing.T) {
+	k := rsaKey(t, "k1")
+	jwksBody, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{k.Public()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("nextRefreshWait clamps healthy wait to min(15m, max(ttl/2, 30s))", func(t *testing.T) {
+		clock := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		client := &http.Client{
+			Transport: authRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusOK)
+				_, _ = rec.Write(jwksBody)
+				return rec.Result(), nil
+			}),
+		}
+		v := New(Config{
+			Issuer:    issuer,
+			JWKSURI:   "https://idp.test/jwks",
+			Audiences: []string{audience},
+			Client:    client,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		v.now = func() time.Time { return clock }
+		if err := v.Refresh(context.Background()); err != nil {
+			t.Fatalf("initial refresh: %v", err)
+		}
+		st := v.issuers[0]
+
+		cases := []struct {
+			ttl        time.Duration
+			lastFailed bool
+			want       time.Duration
+		}{
+			{24 * time.Hour, false, 15 * time.Minute},
+			{30 * time.Minute, false, 15 * time.Minute},
+			{15 * time.Minute, false, 7*time.Minute + 30*time.Second},
+			{10 * time.Minute, false, 5 * time.Minute},
+			{5 * time.Minute, false, 2*time.Minute + 30*time.Second},
+			{time.Minute, false, 30 * time.Second},
+			{20 * time.Second, false, 30 * time.Second},
+			{24 * time.Hour, true, 30 * time.Second},
+			{10 * time.Minute, true, 30 * time.Second},
+		}
+		for _, tc := range cases {
+			v.SetMaxStaleTTL(tc.ttl)
+			if got := st.nextRefreshWait(tc.lastFailed); got != tc.want {
+				t.Errorf("ttl=%v lastFailed=%v: nextRefreshWait = %v, want %v", tc.ttl, tc.lastFailed, got, tc.want)
+			}
+		}
+
+		// When cached keys exceed maxStaleTTL (!isFresh()), wait is refetchInterval even if lastFailed is false.
+		v.SetMaxStaleTTL(5 * time.Minute)
+		clock = clock.Add(6 * time.Minute)
+		if got := st.nextRefreshWait(false); got != refetchInterval {
+			t.Errorf("stale nextRefreshWait = %v, want %v", got, refetchInterval)
+		}
+	})
+
+	t.Run("run loop uses clamped healthy interval and short backoff on failure while fresh", func(t *testing.T) {
+		var status atomic.Int32
+		status.Store(http.StatusOK)
+		client := &http.Client{
+			Transport: authRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				code := int(status.Load())
+				rec.WriteHeader(code)
+				if code == http.StatusOK {
+					_, _ = rec.Write(jwksBody)
+				}
+				return rec.Result(), nil
+			}),
+		}
+
+		for _, tc := range []struct {
+			name        string
+			ttl         time.Duration
+			wantHealthy time.Duration
+		}{
+			{"10m ttl clamps to 5m", 10 * time.Minute, 5 * time.Minute},
+			{"5m ttl clamps to 2m30s", 5 * time.Minute, 2*time.Minute + 30*time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				status.Store(http.StatusOK)
+				v := New(Config{
+					Issuer:      issuer,
+					JWKSURI:     "https://idp.test/jwks",
+					Audiences:   []string{audience},
+					MaxStaleTTL: tc.ttl,
+					Client:      client,
+				}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+				st := v.issuers[0]
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var waits []time.Duration
+				st.sleepFn = func(_ context.Context, d time.Duration) bool {
+					waits = append(waits, d)
+					switch len(waits) {
+					case 1:
+						// First healthy wait done; make the next background refresh fail while keys are still fresh.
+						status.Store(http.StatusInternalServerError)
+						return true
+					case 2:
+						// Short failure-backoff wait done; restore IdP health so the retry succeeds.
+						status.Store(http.StatusOK)
+						return true
+					default:
+						// Observed wait after recovery; stop the loop.
+						cancel()
+						return false
+					}
+				}
+
+				st.run(ctx)
+
+				want := []time.Duration{tc.wantHealthy, refetchInterval, tc.wantHealthy}
+				if len(waits) != len(want) {
+					t.Fatalf("waits = %v, want %v", waits, want)
+				}
+				for i := range want {
+					if waits[i] != want[i] {
+						t.Errorf("waits[%d] = %v, want %v", i, waits[i], want[i])
+					}
+				}
+			})
+		}
+	})
+}

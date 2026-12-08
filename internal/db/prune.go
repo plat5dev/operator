@@ -59,8 +59,10 @@ func ParsePruneCutoff(before, olderThan string, now time.Time) (time.Time, error
 }
 
 // Prune records pruned_through/pruned_xid/pruned_seq in audit_export_state,
-// prunes matching audit_export_index rows, detaches monthly partitions of
-// audit.audit_events CONCURRENTLY, and drops them. Must run as schema owner (O4-1, B-2).
+// detaches monthly partitions of audit.audit_events CONCURRENTLY (or runs
+// FINALIZE on partitions left in inhdetachpending from a prior interrupted run),
+// cleans matching audit_export_index rows after each detach succeeds, and drops
+// the detached tables. Must run as schema owner (O4-1, B-2, W1.6b).
 func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun bool) ([]string, error) {
 	cutoff = monthStartUTC(cutoff)
 
@@ -82,41 +84,71 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 	}
 	defer conn.Release()
 
-	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1, hashtext($2 || '.partitions'))`, partitionLockSpace, Schema); err != nil {
-		return nil, fmt.Errorf("lock audit partitions: %w", err)
+	// Serialize concurrent prune runs with a dedicated advisory lock rather than
+	// holding partitionLockSpace across DETACH CONCURRENTLY (which would block
+	// or deadlock live ensure_partition calls).
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1, hashtext($2 || '.prune'))`, pruneLockSpace, Schema); err != nil {
+		return nil, fmt.Errorf("lock audit prune: %w", err)
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, hashtext($2 || '.partitions'))`, partitionLockSpace, Schema); err != nil {
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1, hashtext($2 || '.prune'))`, pruneLockSpace, Schema); err != nil {
 			_ = conn.Conn().Close(unlockCtx)
 		}
 	}()
 
 	rows, err := conn.Query(ctx, `
-		SELECT c.relname
+		SELECT c.relname, i.inhdetachpending, false AS already_detached
 		FROM pg_inherits i
 		JOIN pg_class p ON p.oid = i.inhparent
 		JOIN pg_class c ON c.oid = i.inhrelid
 		JOIN pg_namespace n ON n.oid = p.relnamespace
 		WHERE n.nspname = $1
 		  AND p.relname = 'audit_events'
+		UNION ALL
+		SELECT c.relname, false AS inhdetachpending, true AS already_detached
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1
+		  AND c.relkind = 'r'
+		  AND NOT c.relispartition
+		  AND c.relname LIKE 'audit_events_y%'
+		  AND NOT EXISTS (
+			  SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid
+		  )
 	`, Schema)
 	if err != nil {
 		return nil, fmt.Errorf("list partitions: %w", err)
 	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	type partRow struct {
+		name            string
+		detachPending   bool
+		alreadyDetached bool
+	}
+	var partRows []partRow
+	for rows.Next() {
+		var r partRow
+		if scanErr := rows.Scan(&r.name, &r.detachPending, &r.alreadyDetached); scanErr != nil {
+			rows.Close()
+			return nil, fmt.Errorf("list partitions: %w", scanErr)
+		}
+		partRows = append(partRows, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list partitions: %w", err)
 	}
 
 	type candidate struct {
-		name  string
-		month time.Time
+		name            string
+		month           time.Time
+		detachPending   bool
+		alreadyDetached bool
 	}
 	var targets []candidate
-	for _, name := range names {
-		m := partNameRe.FindStringSubmatch(name)
+	for _, r := range partRows {
+		m := partNameRe.FindStringSubmatch(r.name)
 		if m == nil {
 			continue
 		}
@@ -124,7 +156,12 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 		month, _ := strconv.Atoi(m[2])
 		partMonth := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
 		if partMonth.Before(cutoff) {
-			targets = append(targets, candidate{name: name, month: partMonth})
+			targets = append(targets, candidate{
+				name:            r.name,
+				month:           partMonth,
+				detachPending:   r.detachPending,
+				alreadyDetached: r.alreadyDetached,
+			})
 		}
 	}
 	sort.Slice(targets, func(i, j int) bool {
@@ -139,13 +176,7 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 		return dropped, nil
 	}
 
-	// Record pruned_through watermark and remove matching audit_export_index rows
-	// BEFORE detaching/dropping partitions so export readers detect pruned gaps (B-2).
-	if err := recordPrunedWatermark(ctx, conn, cutoff); err != nil {
-		return nil, err
-	}
-
-	// Bound lock waits so DETACH CONCURRENTLY / DROP never queues indefinitely.
+	// Bound lock waits so DETACH CONCURRENTLY / FINALIZE / DROP never queue indefinitely.
 	if _, err := conn.Exec(ctx, `SET lock_timeout = '5s'`); err != nil {
 		return nil, fmt.Errorf("set lock_timeout: %w", err)
 	}
@@ -155,21 +186,62 @@ func Prune(ctx context.Context, pool *pgxpool.Pool, cutoff time.Time, dryRun boo
 		_, _ = conn.Exec(resetCtx, `RESET lock_timeout`)
 	}()
 
+	var lastPartEnd time.Time
 	for _, t := range targets {
+		partEnd := t.month.AddDate(0, 1, 0)
 		partIdent := "audit." + pgx.Identifier{t.name}.Sanitize()
-		if _, err := conn.Exec(ctx, "ALTER TABLE audit.audit_events DETACH PARTITION "+partIdent+" CONCURRENTLY"); err != nil {
-			return dropped, fmt.Errorf("detach %s: %w", partIdent, err)
+
+		// 1. Advance pruned_through and pruned_xid/pruned_seq under a brief xact
+		// advisory lock BEFORE detaching so ensure_partition cannot resurrect this
+		// month and ExportPage readers fail closed with 409 CURSOR_AHEAD rather
+		// than silently skipping rows. Keep audit_export_index rows intact until
+		// detach succeeds so a failed/interrupted detach is cleanly re-entrant.
+		if err := advancePrunedWatermark(ctx, conn, partEnd, false); err != nil {
+			return dropped, err
 		}
+
+		// 2. Detach outside any advisory lock (handling inhdetachpending via FINALIZE).
+		if !t.alreadyDetached {
+			detachSQL := "ALTER TABLE audit.audit_events DETACH PARTITION " + partIdent + " CONCURRENTLY"
+			if t.detachPending {
+				detachSQL = "ALTER TABLE audit.audit_events DETACH PARTITION " + partIdent + " FINALIZE"
+			}
+			if _, err := conn.Exec(ctx, detachSQL); err != nil {
+				return dropped, fmt.Errorf("detach %s: %w", partIdent, err)
+			}
+		}
+
+		// 3. Re-sync pruned_xid/pruned_seq (catching any row finalized just before
+		// detach completed) and delete audit_export_index rows for the detached month.
+		if err := advancePrunedWatermark(ctx, conn, partEnd, true); err != nil {
+			return dropped, err
+		}
+
+		// 4. Drop the now-detached partition table.
 		if _, err := conn.Exec(ctx, "DROP TABLE IF EXISTS "+partIdent); err != nil {
 			return dropped, fmt.Errorf("drop %s: %w", partIdent, err)
 		}
 		dropped = append(dropped, t.name)
+		lastPartEnd = partEnd
+	}
+
+	// If cutoff is ahead of the last dropped partition's end (gap months with no
+	// partition), advance pruned_through to cutoff so gap months stay non-resurrectable.
+	if lastPartEnd.Before(cutoff) {
+		if err := advancePrunedWatermark(ctx, conn, cutoff, true); err != nil {
+			return dropped, err
+		}
 	}
 	return dropped, nil
 }
 
-func recordPrunedWatermark(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) error {
+func advancePrunedWatermark(ctx context.Context, conn *pgxpool.Conn, through time.Time, deleteIndex bool) error {
 	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+		// Brief transaction-scoped lock shared with ensure_partition so a concurrent
+		// partition creation cannot race past the updated pruned_through watermark.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2 || '.partitions'))`, partitionLockSpace, Schema); err != nil {
+			return fmt.Errorf("lock audit partitions: %w", err)
+		}
 		var maxXid *string
 		var maxSeq *int64
 		if err := tx.QueryRow(ctx, `
@@ -178,7 +250,7 @@ func recordPrunedWatermark(ctx context.Context, conn *pgxpool.Conn, cutoff time.
 			WHERE occurred_at < $1
 			ORDER BY finalized_xid DESC, finalized_seq DESC
 			LIMIT 1
-		`, cutoff).Scan(&maxXid, &maxSeq); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		`, through).Scan(&maxXid, &maxSeq); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("read max pruned export cursor: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `
@@ -195,11 +267,13 @@ func recordPrunedWatermark(ctx context.Context, conn *pgxpool.Conn, cutoff time.
 			        ELSE pruned_seq
 			    END
 			WHERE id = true
-		`, cutoff, maxXid, maxSeq); err != nil {
+		`, through, maxXid, maxSeq); err != nil {
 			return fmt.Errorf("update pruned_through watermark: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM audit.audit_export_index WHERE occurred_at < $1`, cutoff); err != nil {
-			return fmt.Errorf("prune audit_export_index: %w", err)
+		if deleteIndex {
+			if _, err := tx.Exec(ctx, `DELETE FROM audit.audit_export_index WHERE occurred_at < $1`, through); err != nil {
+				return fmt.Errorf("prune audit_export_index: %w", err)
+			}
 		}
 		return nil
 	})

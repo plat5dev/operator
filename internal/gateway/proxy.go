@@ -2,12 +2,17 @@ package gateway
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -28,10 +33,13 @@ type forward struct {
 	member        string
 	peerTrusted   bool
 	contentDigest string
+	bodyDL        *readDeadlineBody
 	startedAt     time.Time
 }
 
 type forwardKey struct{}
+
+var errUpgradeNotAllowed = errors.New("upstream protocol upgrade is not permitted")
 
 // untrustedForwardedHeaders are stripped before proxying when the direct TCP peer
 // is not in TRUSTED_PROXIES so untrusted callers cannot spoof forwarded metadata.
@@ -41,6 +49,16 @@ var untrustedForwardedHeaders = []string{
 	"X-Forwarded-Host",
 	"X-Forwarded-Port",
 	"Forwarded",
+}
+
+// upgradeAndTrailerHeaders are hop-by-hop protocol upgrade and trailer negotiation
+// headers that httputil.ReverseProxy may re-add after removeHopByHopHeaders.
+var upgradeAndTrailerHeaders = []string{
+	"Connection",
+	"Upgrade",
+	"HTTP2-Settings",
+	"Te",
+	"Trailer",
 }
 
 func (g *Gateway) normalizeTimeoutPair(connect, read time.Duration) routes.TimeoutPair {
@@ -112,37 +130,176 @@ type multiReadCloser struct {
 	io.Closer
 }
 
+// stripTrailerBody ensures that even unannounced upstream HTTP/1.1 chunked
+// response trailers populated by net/http at EOF/Close are discarded before
+// httputil.ReverseProxy forwards them to the client.
+type stripTrailerBody struct {
+	io.ReadCloser
+	res *http.Response
+}
+
+func (b *stripTrailerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.res != nil {
+		b.res.Trailer = nil
+	}
+	return n, err
+}
+
+func (b *stripTrailerBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.res != nil {
+		b.res.Trailer = nil
+	}
+	return err
+}
+
+type readDeadlineSetter interface {
+	SetReadDeadline(time.Time) error
+}
+
+// readDeadlineBody applies a bounded per-read idle/progress TCP read deadline on
+// an unbuffered request body, capped at maxTotal from the first Read so active
+// streaming uploads succeed up to the upstream timeout while stalled or slowloris
+// clients abort cleanly. The deadline is cleared (time.Time{}) as soon as the body
+// hits EOF/error or closes so streaming responses are never cut short.
+type readDeadlineBody struct {
+	io.ReadCloser
+	rc          readDeadlineSetter
+	idleTimeout time.Duration
+	maxTotal    time.Duration
+	now         func() time.Time
+
+	timedOut atomic.Bool
+
+	mu           sync.Mutex
+	started      bool
+	cleared      bool
+	maxDeadline  time.Time
+	lastDeadline time.Time
+}
+
+func newReadDeadlineBody(body io.ReadCloser, rc readDeadlineSetter, idleTimeout, maxTotal time.Duration) *readDeadlineBody {
+	if maxTotal <= 0 {
+		maxTotal = defaultUpstreamTimeout
+	}
+	if idleTimeout <= 0 || idleTimeout > maxTotal {
+		idleTimeout = maxTotal
+	}
+	return &readDeadlineBody{
+		ReadCloser:  body,
+		rc:          rc,
+		idleTimeout: idleTimeout,
+		maxTotal:    maxTotal,
+		now:         time.Now,
+	}
+}
+
+func (b *readDeadlineBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if !b.cleared {
+		now := b.now()
+		if !b.started {
+			b.started = true
+			b.maxDeadline = now.Add(b.maxTotal)
+			next := now.Add(b.idleTimeout)
+			if next.After(b.maxDeadline) {
+				next = b.maxDeadline
+			}
+			b.lastDeadline = next
+			_ = b.rc.SetReadDeadline(next)
+		} else if b.lastDeadline.Before(b.maxDeadline) {
+			next := now.Add(b.idleTimeout)
+			if next.After(b.maxDeadline) {
+				next = b.maxDeadline
+			}
+			if next.Sub(b.lastDeadline) >= b.idleTimeout/4 || next.Equal(b.maxDeadline) {
+				b.lastDeadline = next
+				_ = b.rc.SetReadDeadline(next)
+			}
+		}
+	}
+	b.mu.Unlock()
+
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		if isReadTimeout(err) {
+			b.timedOut.Store(true)
+		}
+		b.Clear()
+	}
+	return n, err
+}
+
+func (b *readDeadlineBody) TimedOut() bool {
+	return b.timedOut.Load()
+}
+
+func (b *readDeadlineBody) Close() error {
+	b.Clear()
+	return b.ReadCloser.Close()
+}
+
+func (b *readDeadlineBody) Clear() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.cleared {
+		b.cleared = true
+		if b.started {
+			_ = b.rc.SetReadDeadline(time.Time{})
+		}
+	}
+}
+
+func isReadTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // prepareBodyDigest buffers non-streaming bodies up to signing.MaxDigestBodySize (64 KiB)
 // and computes the RFC 9530 SHA-256 Content-Digest bound into X-Plat5-Signature v2.
-// Bodies exceeding 64 KiB are reassembled into a streaming ReadCloser with an empty digest.
-func prepareBodyDigest(r *http.Request) (string, error) {
+// Empty bodies return the SHA-256 digest of 0 bytes so empty-body signatures cannot be
+// replayed with an injected >64 KiB body. Only bodies exceeding 64 KiB are reassembled
+// into a streaming ReadCloser with an empty digest.
+// buffered reports whether the entire request body has been consumed into memory (or was empty).
+func prepareBodyDigest(r *http.Request) (digest string, buffered bool, err error) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return "", nil
+		r.TransferEncoding = nil
+		r.Trailer = nil
+		return signing.ContentDigest(nil), true, nil
 	}
 	if r.ContentLength > signing.MaxDigestBodySize {
-		return "", nil
+		return "", false, nil
 	}
 	orig := r.Body
 	buf, err := io.ReadAll(io.LimitReader(orig, signing.MaxDigestBodySize+1))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(buf) > signing.MaxDigestBodySize {
 		r.Body = multiReadCloser{
 			Reader: io.MultiReader(bytes.NewReader(buf), orig),
 			Closer: orig,
 		}
-		return "", nil
+		return "", false, nil
 	}
 	_ = orig.Close()
+	r.TransferEncoding = nil
+	r.Trailer = nil
 	if len(buf) == 0 {
 		r.Body = http.NoBody
 		r.ContentLength = 0
-		return "", nil
+		return signing.ContentDigest(nil), true, nil
 	}
 	r.Body = io.NopCloser(bytes.NewReader(buf))
 	r.ContentLength = int64(len(buf))
-	return signing.ContentDigest(buf), nil
+	return signing.ContentDigest(buf), true, nil
 }
 
 func (g *Gateway) newProxy() *httputil.ReverseProxy {
@@ -151,12 +308,19 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			f := pr.In.Context().Value(forwardKey{}).(*forward)
 			pr.SetURL(f.res.Target)
-			// Strip /services/{service} while preserving exact percent-encoding and query string.
+			// Strip /services/{service} and forward the canonicalized upstream path
+			// while preserving the original query string.
 			if u, err := url.ParseRequestURI(f.res.UpstreamPath); err == nil {
 				pr.Out.URL.Path = u.Path
 				pr.Out.URL.RawPath = u.RawPath
 			}
+			// Strip protocol upgrade and trailer negotiation headers that ReverseProxy may re-add,
+			// and clear outbound trailers so client chunked trailers can never reach upstream.
+			pr.Out.Trailer = nil
 			h := pr.Out.Header
+			for _, k := range upgradeAndTrailerHeaders {
+				h.Del(k)
+			}
 			for _, k := range stripped {
 				h.Del(k)
 			}
@@ -196,6 +360,14 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 			}
 		},
 		ModifyResponse: func(res *http.Response) error {
+			if res.StatusCode == http.StatusSwitchingProtocols {
+				return errUpgradeNotAllowed
+			}
+			res.Trailer = nil
+			if res.Body != nil && res.Body != http.NoBody {
+				res.Body = &stripTrailerBody{ReadCloser: res.Body, res: res}
+			}
+
 			f := res.Request.Context().Value(forwardKey{}).(*forward)
 			g.upstreamRequests.Inc(f.res.Service, strconv.Itoa(res.StatusCode))
 			g.upstreamDuration.Observe(time.Since(f.startedAt).Seconds(), f.res.Service)
@@ -236,6 +408,11 @@ func (g *Gateway) newProxy() *httputil.ReverseProxy {
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			f := r.Context().Value(forwardKey{}).(*forward)
 			g.upstreamDuration.Observe(time.Since(f.startedAt).Seconds(), f.res.Service)
+			if f.bodyDL != nil && f.bodyDL.TimedOut() {
+				g.upstreamRequests.Inc(f.res.Service, "400")
+				apierr.InvalidRequestMessage(w, r, "Failed to read request body.", nil)
+				return
+			}
 			if r.Context().Err() != nil {
 				g.upstreamRequests.Inc(f.res.Service, "client_canceled")
 				if st := audit.StateFrom(r.Context()); st != nil {

@@ -84,35 +84,39 @@ type identityHolder struct {
 }
 
 type Gateway struct {
-	registry         *routes.Registry
-	proxy            *httputil.ReverseProxy
-	defaultTimeout   time.Duration
-	transportMu      sync.RWMutex
-	transports       map[routes.TimeoutPair]*http.Transport
-	auth             Authenticator
-	identity         atomic.Pointer[identityHolder]
-	authorizer       atomic.Pointer[authzHolder]
-	audit            AuditWriter
-	signer           *Signer
-	origins          map[string]bool
-	trustedProxies   []netip.Prefix
-	unauthenticated  *metrics.Counter
-	httpRequests     *metrics.Counter
-	httpDuration     *metrics.Histogram
-	upstreamRequests *metrics.Counter
-	upstreamDuration *metrics.Histogram
-	log              *slog.Logger
+	registry            *routes.Registry
+	proxy               *httputil.ReverseProxy
+	defaultTimeout      time.Duration
+	bodyReadTimeout     time.Duration
+	accessRoutesTimeout time.Duration
+	transportMu         sync.RWMutex
+	transports          map[routes.TimeoutPair]*http.Transport
+	auth                Authenticator
+	identity            atomic.Pointer[identityHolder]
+	authorizer          atomic.Pointer[authzHolder]
+	audit               AuditWriter
+	signer              *Signer
+	origins             map[string]bool
+	trustedProxies      []netip.Prefix
+	unauthenticated     *metrics.Counter
+	httpRequests        *metrics.Counter
+	httpDuration        *metrics.Histogram
+	upstreamRequests    *metrics.Counter
+	upstreamDuration    *metrics.Histogram
+	log                 *slog.Logger
 }
 
 const (
-	plat5Prefix      = "X-Plat5-"
-	asMemberHeader   = "X-Plat5-As-Member"
-	reasonHeader     = "X-Plat5-Operator-Reason"
-	operatorHeader   = "X-Plat5-Operator-Id"
-	memberHeader     = "X-Plat5-Member-Id"
-	preflightMethods = "GET, HEAD, POST, PUT, PATCH, DELETE"
-	preflightHeaders = "Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent"
-	maxMemberIDLen   = 256
+	plat5Prefix            = "X-Plat5-"
+	asMemberHeader         = "X-Plat5-As-Member"
+	reasonHeader           = "X-Plat5-Operator-Reason"
+	operatorHeader         = "X-Plat5-Operator-Id"
+	memberHeader           = "X-Plat5-Member-Id"
+	preflightMethods       = "GET, HEAD, POST, PUT, PATCH, DELETE"
+	preflightHeaders       = "Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent"
+	maxMemberIDLen         = 256
+	defaultUpstreamTimeout = 30 * time.Second
+	defaultBodyIdleTimeout = 15 * time.Second
 )
 
 var (
@@ -139,17 +143,18 @@ func New(cfg Config) *Gateway {
 	}
 	timeout := cfg.UpstreamTimeout
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = defaultUpstreamTimeout
 	}
 	g := &Gateway{
-		registry:       cfg.Registry,
-		defaultTimeout: timeout,
-		transports:     map[routes.TimeoutPair]*http.Transport{},
-		auth:           cfg.Auth,
-		audit:          cfg.Audit,
-		signer:         cfg.Signer,
-		origins:        map[string]bool{},
-		trustedProxies: cfg.TrustedProxies,
+		registry:            cfg.Registry,
+		defaultTimeout:      timeout,
+		accessRoutesTimeout: accessRoutesTimeout,
+		transports:          map[routes.TimeoutPair]*http.Transport{},
+		auth:                cfg.Auth,
+		audit:               cfg.Audit,
+		signer:              cfg.Signer,
+		origins:             map[string]bool{},
+		trustedProxies:      cfg.TrustedProxies,
 		unauthenticated: reg.Counter("operator_unauthenticated_total",
 			"Requests answered 401, by reason. They are not audit events.", "reason"),
 		httpRequests: reg.Counter("http_requests_total",
@@ -275,10 +280,9 @@ func validReason(v string) bool {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	id := strings.TrimSpace(r.Header.Get("X-Request-ID"))
-	if !httpx.ValidRequestID(id) {
-		id = httpx.NewRequestID()
-	}
+	// Always generate a fresh server-side request ID; never trust client-chosen
+	// X-Request-ID (prevents 24h audit deduplication bypass; docs/concepts/model.md).
+	id := httpx.NewRequestID()
 
 	peerTrusted := isTrustedPeer(r, g.trustedProxies)
 	parentCtx := r.Context()
@@ -300,7 +304,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for k, v := range securityHeaders {
 		h.Set(k, v)
 	}
-	if r.TLS != nil || (peerTrusted && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")) {
+	if urlScheme(r, g.trustedProxies) == "https" {
 		h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 	if len(g.origins) > 0 {
@@ -440,6 +444,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rejectStatus int
 	var rejectWrite func()
 	switch {
+	case errors.Is(pathErr, routes.ErrControlPlaneNotReady):
+		rejectStatus = http.StatusServiceUnavailable
+		rejectWrite = func() { apierr.Unavailable(w, r) }
 	case pathErr != nil:
 		rejectStatus = http.StatusBadRequest
 		rejectWrite = func() {
@@ -498,6 +505,46 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 7. Buffer small non-streaming bodies for Content-Digest v2 signing (S-2) BEFORE
+	// writing a pending audit intent, with a bounded read deadline cleared immediately
+	// afterward so slow-trickle clients cannot hold pending audit rows open past
+	// AUDIT_PENDING_TIMEOUT and streaming responses are not affected.
+	var (
+		contentDigest string
+		bodyBuffered  bool
+	)
+	if g.signer != nil {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(g.bodyReadTimeoutFor(match)))
+		var bodyErr error
+		contentDigest, bodyBuffered, bodyErr = prepareBodyDigest(r)
+		_ = rc.SetReadDeadline(time.Time{})
+		if bodyErr != nil {
+			timedOut := isReadTimeout(bodyErr)
+			if g.audit != nil {
+				in := intent(r, id, start, ip, op, match, asMember, reason, res)
+				in.Outcome = audit.Rejected
+				zero := int64(0)
+				in.ResponseBytes = &zero
+				if timedOut || r.Context().Err() == nil {
+					status := http.StatusBadRequest
+					in.Status = &status
+				}
+				if err := g.audit.WriteIntent(context.WithoutCancel(r.Context()), in); err != nil {
+					if timedOut || r.Context().Err() == nil {
+						apierr.Unavailable(w, r)
+					}
+					return
+				}
+			}
+			if !timedOut && r.Context().Err() != nil {
+				return
+			}
+			apierr.InvalidRequestMessage(w, r, "Failed to read request body.", nil)
+			return
+		}
+	}
+
 	// Nothing past authentication forwards until the audit intent is written.
 	if g.audit != nil {
 		in := intent(r, id, start, ip, op, match, asMember, reason, res)
@@ -527,21 +574,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 9. Buffer small non-streaming bodies for Content-Digest v2 signing (S-2), then forward.
-	var contentDigest string
-	if g.signer != nil {
-		var bodyErr error
-		contentDigest, bodyErr = prepareBodyDigest(r)
-		if bodyErr != nil {
-			if r.Context().Err() != nil {
-				if state != nil {
-					state.ClientGone = true
-				}
-				return
-			}
-			apierr.InvalidRequestMessage(w, r, "Failed to read request body.", nil)
-			return
-		}
+	// 9. Bound client request-body reads on unbuffered requests (e.g. normal mutating
+	// requests when signing is off, or >64 KiB streaming uploads) so slow-trickle
+	// clients cannot hold pending audit rows open past AUDIT_PENDING_TIMEOUT.
+	// The read deadline is cleared as soon as the body finishes reading so streaming
+	// responses are unaffected.
+	var bodyDL *readDeadlineBody
+	if !bodyBuffered && r.Body != nil && r.Body != http.NoBody {
+		maxTotal := g.bodyReadTimeoutFor(match)
+		idle := min(defaultBodyIdleTimeout, maxTotal)
+		bodyDL = newReadDeadlineBody(r.Body, http.NewResponseController(w), idle, maxTotal)
+		defer bodyDL.Clear()
+		r.Body = bodyDL
 	}
 
 	f := &forward{
@@ -550,6 +594,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		chain:         res.chain,
 		peerTrusted:   peerTrusted,
 		contentDigest: contentDigest,
+		bodyDL:        bodyDL,
 		startedAt:     time.Now(),
 	}
 	if asMember != "" {
@@ -560,6 +605,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		state.Forwarded = true
 	}
 	g.proxy.ServeHTTP(w, r)
+}
+
+func (g *Gateway) bodyReadTimeoutFor(match *routes.Resolution) time.Duration {
+	if g.bodyReadTimeout > 0 {
+		return g.bodyReadTimeout
+	}
+	if match != nil && match.Timeout > 0 {
+		return match.Timeout
+	}
+	if g.defaultTimeout > 0 {
+		return g.defaultTimeout
+	}
+	return defaultUpstreamTimeout
 }
 
 func (g *Gateway) unauthorized(w http.ResponseWriter, r *http.Request, reason string) {

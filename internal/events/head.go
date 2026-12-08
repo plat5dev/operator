@@ -22,7 +22,7 @@ type Head struct {
 	mu           sync.Mutex
 	cur          Cursor
 	gen          uint64        // bumped on timeline fork or backward reset
-	advanceEpoch uint64        // bumped by Advance to prevent stale Sync overwrites
+	advanceEpoch uint64        // bumped whenever cur initializes or advances forward on the same timeline
 	changed      chan struct{} // closed when cur changes
 	stopped      chan struct{} // closed when Follow returns or Close is called
 	stopOnce     sync.Once
@@ -87,7 +87,8 @@ func (h *Head) Advance(next Cursor) {
 
 // Sync updates the head from a fresh store read taken after capturing readEpoch.
 // Moving downward or switching timeline bumps gen so waiters wake immediately to
-// observe CURSOR_AHEAD, unless Advance raced ahead on the same timeline.
+// observe CURSOR_AHEAD, unless a concurrent Advance or forward Sync raced ahead
+// on the same timeline.
 func (h *Head) Sync(next Cursor, readEpoch uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -97,8 +98,12 @@ func (h *Head) Sync(next Cursor, readEpoch uint64) {
 	if next == h.cur {
 		return
 	}
+	initializedOrAdvanced := h.cur.IsZero() || (next.Timeline == h.cur.Timeline && next.Compare(h.cur) > 0)
 	timelineChanged := !h.cur.IsZero() && next.Timeline != h.cur.Timeline
 	movedBackward := !h.cur.IsZero() && next.Timeline == h.cur.Timeline && next.Compare(h.cur) < 0
+	if initializedOrAdvanced {
+		h.advanceEpoch++
+	}
 	if timelineChanged || movedBackward {
 		h.gen++
 	}

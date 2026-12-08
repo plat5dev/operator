@@ -1,25 +1,32 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/plat5dev/operator/internal/apierr"
 	"github.com/plat5dev/operator/internal/auth"
 	"github.com/plat5dev/operator/internal/authorizer"
 	"github.com/plat5dev/operator/internal/httpx"
 	"github.com/plat5dev/operator/internal/identity"
+	"github.com/plat5dev/operator/internal/routes"
 )
 
 const (
-	maxAccessRoutesBodyBytes = 256 << 10
-	maxAccessRoutesChecks    = 100
-	maxCheckPathLen          = 2048
+	maxAccessRoutesBodyBytes       = 256 << 10
+	maxAccessRoutesChecks          = 100
+	maxAccessRoutesIdentityLookups = 20
+	maxCheckPathLen                = 2048
+	accessRoutesTimeout            = 5 * time.Second
 )
+
+var errTooManyIdentityLookups = errors.New("too many distinct identity lookups")
 
 var allowedCheckMethods = map[string]bool{
 	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true,
@@ -37,12 +44,22 @@ type accessRouteCheck struct {
 }
 
 type accessRouteResult struct {
-	Allowed bool   `json:"allowed"`
-	Reason  string `json:"reason,omitempty"`
+	Allowed bool `json:"allowed"`
 }
 
 func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, reqID, ip string, op *auth.Operator) {
+	timeout := g.accessRoutesTimeout
+	if timeout <= 0 {
+		timeout = accessRoutesTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(timeout))
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxAccessRoutesBodyBytes+1))
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		apierr.InvalidRequest(w, r)
 		return
@@ -100,7 +117,60 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 
-	// Per-request deduplication of identity lookups (O4-3: no cross-request cache).
+	// Resolve routes purely in memory first so we can fail closed (503) if
+	// control-plane discovery is still cold, and reject batches whose worst-case
+	// distinct node + (node, as_member) lookups exceed maxAccessRoutesIdentityLookups
+	// BEFORE issuing any network calls to identity (prevents 200 vs 422 node
+	// existence oracle when a nonexistent node short-circuits member lookups).
+	type parsedCheck struct {
+		res      *routes.Resolution
+		asMember string
+		reason   string
+		skip     bool
+	}
+	type nodeMemberKey struct {
+		nodeID, memberID string
+	}
+	parsed := make([]parsedCheck, len(req.Checks))
+	uniqueNodes := make(map[string]struct{}, len(req.Checks))
+	uniqueNodeMembers := make(map[nodeMemberKey]struct{})
+	for i, c := range req.Checks {
+		m, pathErr := g.registry.Resolve(c.Method, c.Path)
+		if errors.Is(pathErr, routes.ErrControlPlaneNotReady) {
+			apierr.Unavailable(w, r)
+			return
+		}
+		if pathErr != nil || m == nil || m.Unlisted {
+			parsed[i].skip = true
+			continue
+		}
+		asMember := strings.TrimSpace(c.AsMember)
+		reason := strings.TrimSpace(c.Reason)
+		if asMember != "" && m.NodeID == "" {
+			parsed[i].skip = true
+			continue
+		}
+		parsed[i] = parsedCheck{
+			res:      m,
+			asMember: asMember,
+			reason:   reason,
+		}
+		if m.NodeID != "" {
+			uniqueNodes[m.NodeID] = struct{}{}
+			if asMember != "" {
+				uniqueNodeMembers[nodeMemberKey{nodeID: m.NodeID, memberID: asMember}] = struct{}{}
+			}
+		}
+	}
+	if len(uniqueNodes)+len(uniqueNodeMembers) > maxAccessRoutesIdentityLookups {
+		apierr.ValidationFields(w, r, "", apierr.Field{
+			Path:    "checks",
+			Message: fmt.Sprintf("checks require more than %d distinct identity lookups.", maxAccessRoutesIdentityLookups),
+		})
+		return
+	}
+
+	// Per-request deduplication and hard lookup cap for identity calls (no cross-request cache).
 	type chainResult struct {
 		chain []identity.Node
 		err   error
@@ -112,9 +182,10 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 		memberType string
 		err        error
 	}
-	chainCache := make(map[string]chainResult, len(req.Checks))
+	chainCache := make(map[string]chainResult, len(uniqueNodes))
 	memberCache := make(map[memberKey]memberResult)
 	ident := g.currentIdentity()
+	identityLookups := 0
 
 	resolveDedup := func(nodeID, asMember string) resolved {
 		var out resolved
@@ -127,7 +198,12 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 		}
 		cr, ok := chainCache[nodeID]
 		if !ok {
-			cr.chain, cr.err = ident.Chain(r.Context(), nodeID, reqID)
+			if identityLookups >= maxAccessRoutesIdentityLookups {
+				out.err = errTooManyIdentityLookups
+				return out
+			}
+			identityLookups++
+			cr.chain, cr.err = ident.Chain(ctx, nodeID, reqID)
 			chainCache[nodeID] = cr
 		}
 		out.chain, out.err = cr.chain, cr.err
@@ -137,7 +213,12 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 		mk := memberKey{rootID: out.chain[0].ID, memberID: asMember}
 		mr, ok := memberCache[mk]
 		if !ok {
-			mr.memberType, mr.err = ident.Member(r.Context(), mk.rootID, mk.memberID, reqID)
+			if identityLookups >= maxAccessRoutesIdentityLookups {
+				out.err = errTooManyIdentityLookups
+				return out
+			}
+			identityLookups++
+			mr.memberType, mr.err = ident.Member(ctx, mk.rootID, mk.memberID, reqID)
 			memberCache[mk] = mr
 		}
 		out.memberType, out.err = mr.memberType, mr.err
@@ -149,29 +230,31 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 	var batchItems []authorizer.BatchItem
 
 	for i, c := range req.Checks {
-		m, pathErr := g.registry.Resolve(c.Method, c.Path)
-		if pathErr != nil || m == nil || m.Unlisted {
+		pc := parsed[i]
+		if pc.skip {
 			results[i] = accessRouteResult{Allowed: false}
 			continue
 		}
-		asMember := strings.TrimSpace(c.AsMember)
-		reason := strings.TrimSpace(c.Reason)
-		if asMember != "" && m.NodeID == "" {
-			results[i] = accessRouteResult{Allowed: false}
-			continue
-		}
-		res := resolveDedup(m.NodeID, asMember)
+		m := pc.res
+		res := resolveDedup(m.NodeID, pc.asMember)
 		if res.err != nil {
+			if errors.Is(res.err, errTooManyIdentityLookups) {
+				apierr.ValidationFields(w, r, "", apierr.Field{
+					Path:    "checks",
+					Message: fmt.Sprintf("checks require more than %d distinct identity lookups.", maxAccessRoutesIdentityLookups),
+				})
+				return
+			}
 			if errors.Is(res.err, identity.ErrNotFound) || errors.Is(res.err, identity.ErrNotActive) {
 				results[i] = accessRouteResult{Allowed: false}
 				continue
 			}
-			g.log.ErrorContext(r.Context(), "identity unavailable during /access/routes", "request_id", reqID, "err", res.err)
+			g.log.ErrorContext(ctx, "identity unavailable during /access/routes", "request_id", reqID, "err", res.err)
 			apierr.Unavailable(w, r)
 			return
 		}
 		item := authorizer.BatchItem{
-			Action:   buildAuthZENAction(c.Method, m, asMember, res.memberType, reason),
+			Action:   buildAuthZENAction(c.Method, m, pc.asMember, res.memberType, pc.reason),
 			Resource: buildAuthZENResource(m, res.found()),
 		}
 		if len(m.Params) > 0 {
@@ -187,19 +270,21 @@ func (g *Gateway) handleAccessRoutes(w http.ResponseWriter, r *http.Request, req
 				results[idx] = accessRouteResult{Allowed: true}
 			}
 		} else {
-			evals, err := authz.EvaluateBatch(r.Context(), buildAuthZENSubject(op), map[string]any{
+			evals, err := authz.EvaluateBatch(ctx, buildAuthZENSubject(op), map[string]any{
 				"client_ip":  ip,
 				"request_id": reqID,
 			}, batchItems)
 			if err != nil {
-				g.log.ErrorContext(r.Context(), "authorizer unavailable during /access/routes", "request_id", reqID, "err", err)
+				g.log.ErrorContext(ctx, "authorizer unavailable during /access/routes", "request_id", reqID, "err", err)
 				apierr.Unavailable(w, r)
 				return
 			}
 			for j, idx := range batchIndices {
+				// Omit policy denial reason on allowed:false so /access/routes cannot
+				// act as an unaudited cross-tenant node/member existence oracle
+				// distinguishing pre-AuthZEN ErrNotFound/ErrNotActive from AuthZEN denials.
 				results[idx] = accessRouteResult{
 					Allowed: evals[j].Allowed,
-					Reason:  evals[j].Reason,
 				}
 			}
 		}
