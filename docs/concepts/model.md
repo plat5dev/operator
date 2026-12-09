@@ -2,7 +2,7 @@
 
 > The operator plane's concepts and principles. When another doc disagrees with this page, the other doc is wrong.
 
-The operator plane is a second front door onto the services a Plat5 deployment runs. Perimeter and hierarchy access live at the front door (Plat5 `docs/concepts/model.md`, principle 3): services never validate JWTs or re-implement hierarchy RBAC, so any trusted front door on the private network can call them (optionally authenticated with plane-separated `X-Plat5-Signature` v2). This front door is for operators: it validates a token from a configured operator IdP, matches a declared service route, resolves any Plat5 node chain on the route, records the request in the operator audit log, asks an OpenID AuthZEN 1.0 authorizer whether the operator may call it, and forwards the service's own path, by node id.
+The operator plane is a second front door onto a Plat5 deployment's services. Because perimeter and hierarchy access live at the front door (Plat5 `docs/concepts/model.md`, principle 3), services never validate JWTs or re-implement hierarchy RBAC—any trusted front door on the private network can call them, optionally authenticated with plane-separated `X-Plat5-Signature` v2. For each operator request, this gateway validates a token from a configured operator IdP, matches a declared service route, resolves any Plat5 node chain on the route, records the request in the operator audit log, checks an OpenID AuthZEN 1.0 authorizer, and forwards the service's own path by node id.
 
 ```
 operator token  →  operator gateway  →  /services/{service}/{path}  →  service
@@ -37,16 +37,16 @@ Neither gateway calls the other. This gateway serves no UI, stores no accounts, 
 | What the service is told | The upstream path; the chain, when the route names a node; `X-Plat5-Operator-Id`; the member only when acting as one; optional `X-Plat5-Signature` v2 (`plane=operator`) | The rewritten path, the chain, the member; on a user route, the user id; optional `X-Plat5-Signature` v2 (`plane=customer`) |
 | Where it's recorded | The operator audit log | The tree's audit log |
 
-The operator is the actor. The service and path are the target. The service implements the action against the path. It may record who acted, from the headers, and may verify `X-Plat5-Signature` v2 to confirm requests came from the trusted gateway, but it never decides operator access from caller headers: access is the front door's.
+The operator is the actor; the service and path are the target. The service executes the action against the path, may record who acted from the headers, and may verify `X-Plat5-Signature` v2 to confirm the request came from the trusted gateway—but it never decides operator access from caller headers. Access belongs to the front door.
 
-The operator id is not a customer member, not a customer user, and not a customer IdP subject. It's never written into the path.
+The operator id is not a customer member, customer user, or customer IdP subject, and it is never written into the path.
 
 ## Principles
 
 1. **The operator is the actor; `/services/{service}/{path}` is the target.** Node ids in the path, never slugs. The operator id is never in the path.
 2. **One-way dependency onto Plat5.** Plat5 knows nothing about the operator plane. This gateway never calls Plat5's customer gateway; it optionally reads Plat5's control-plane catalog (`GET /internal/services`) and service self-description manifests (`GET /internal/routes`) for routing, and calls Plat5 identity's documented service API for node chains and member checks.
-3. **Services are told what Plat5's gateway would tell them, and portable config holds no secrets or deployment URLs.** Forwarded requests carry only the route node's chain, a member id when explicitly acting as one, `X-Plat5-Operator-Id`, and (when configured) a plane-separated `X-Plat5-Signature` v2 (`plane=operator`). Meanwhile, portable `operator.yml` declares policy shape (`authorizer.mode`, `policy_claims`, optional route overrides) with no secrets or hardcoded deployment URLs — core service URLs (`IDENTITY_URL`, `IDENTITY_INTERNAL_URL`, `PLAT5_AUDIT_URL`, `PLAT5_AUDIT_INTERNAL_URL`, `OPERATOR_AUDIT_URL`, `AUDIT_URL`, `CONTROL_PLANE_URL`) and credentials (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE` / `AUTH_*`, `OPERATOR_UPSTREAM_SIGNING_KEY`) come from environment variables.
-4. **A member id only by saying so.** `X-Plat5-As-Member`, on a node-scoped request, for a member active in the route node's tree. Access is still the operator's (decided by the authorizer), never the member's.
+3. **Services receive what Plat5's gateway would send, and portable config holds no secrets or deployment URLs.** Forwarded requests carry only the route node's chain, a member id when explicitly acting as one, `X-Plat5-Operator-Id`, and (when configured) a plane-separated `X-Plat5-Signature` v2 (`plane=operator`). Portable `operator.yml` declares policy shape (`authorizer.mode`, `policy_claims`, optional route overrides) without secrets or hardcoded deployment URLs. Core service URLs (`IDENTITY_URL`, `IDENTITY_INTERNAL_URL`, `PLAT5_AUDIT_URL`, `PLAT5_AUDIT_INTERNAL_URL`, `OPERATOR_AUDIT_URL`, `AUDIT_URL`, `CONTROL_PLANE_URL`) and credentials (`AUTHORIZER_URL`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE` / `AUTH_*`, `OPERATOR_UPSTREAM_SIGNING_KEY`) come from environment variables.
+4. **A member id only when explicitly requested.** `X-Plat5-As-Member` requires a node-scoped request and an active member in the route node's tree. Access is still evaluated for the operator by the authorizer, never the member.
 5. **Default-closed routing; every authenticated request is recorded before it's answered.** Unlisted paths return **404** unless a service explicitly sets `allow_unlisted_routes: true`. Audit is on or off for the deployment, and on by default.
 6. **Configured operator IdPs are the only source of who is an operator.** Single-issuer (`AUTH_*`) or multi-issuer (`IDP_CONFIG_FILE`); no accounts, passwords, or sessions here.
 7. **Authorization lives in an external AuthZEN PDP.** No role, group, or allow-list logic is hardcoded in this gateway. Every request is evaluated live (no cache) when `authorizer.mode: authzen`, failing closed.
@@ -67,9 +67,9 @@ The operator id is not a customer member, not a customer user, and not a custome
 
 ### What it's for
 
-Operator work on a Plat5 deployment's customers: browsing the tree, fixing data during an incident, restoring a deleted project, suspending a person, recovering an org that lost its last admin. Each of these is a call to a service's own API at `/services/{service}/{path…}` by node id, authorized by an external AuthZEN PDP and recorded in the operator audit log.
+Operator work across a Plat5 deployment's customers: browsing the tree, fixing data during an incident, restoring a deleted project, suspending a person, or recovering an org that lost its last admin. Every action calls a service's own API at `/services/{service}/{path…}` by node id, is authorized by an external AuthZEN PDP, and is recorded in the operator audit log.
 
-Support that a customer should see and consent to is a binding in the customer's tree, not this plane: a time-limited or revocable support role the customer binds (Plat5 `docs/concepts/access.md`). This plane is for what happens without the customer in the loop.
+Support that a customer should see and consent to belongs in the customer's tree as a time-limited or revocable support role binding (Plat5 `docs/concepts/access.md`). This plane is for work that happens without the customer in the loop.
 
 ### Not in the operator plane
 
@@ -106,7 +106,7 @@ Do not add these because they would be convenient:
 
 - Every authenticated request waits on one internal audit intent write before it's answered. That's the price of "no request reaches a service unrecorded".
 - When `authorizer.mode: authzen`, every valid request waits on a live, uncached AuthZEN evaluation before forwarding. Operator traffic is low-volume and high-privilege; instant revocation matters more than caching.
-- A route that names a node waits on identity for the node's chain on its first request. Chains are cached for good after that, since nodes never move.
+- A route that names a node waits on identity for the node's chain on its first request. Chains are cached for the life of the process after that, since nodes never move.
 - Ids in a query string or a body aren't seen by this gateway. A route whose body names a second customer is recorded on its path alone.
 
 ## Next

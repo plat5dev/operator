@@ -1,6 +1,6 @@
 # Environment
 
-Every variable each binary reads. Unset means the default; a blank value counts as unset.
+Environment variables read by each binary. Unset and blank values use the default.
 
 ## Gateway
 
@@ -10,7 +10,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 |----------|---------|--|
 | `PORT` | `5004` | API listener |
 | `INTERNAL_PORT` | `8004` | `/health/live`, `/health/ready`, `/metrics`, `POST /reload` (must differ from `PORT`) |
-| `LOG_LEVEL` | `info` | Structured JSON log threshold (`debug`, `info`, `warn`/`warning`, `error`). Invalid fails boot |
+| `LOG_LEVEL` | `info` | Structured JSON log threshold (`debug`, `info`, `warn`/`warning`, `error`). Invalid values fail boot |
 | `CONFIG_FILE` | `operator.yml` (`/operator.yml` in the image) | Portable operator config ([`reference/config.md`](config.md)) |
 | `CONTROL_PLANE_URL` | | Plat5 control-plane internal URL (e.g. `http://control-plane:5003`) for `GET /internal/services` discovery. When set, `/health/ready` waits for the initial snapshot |
 | `IDENTITY_URL` | | Plat5 identity public base URL (e.g. `http://identity:3000`). Synthesizes or overrides `services.identity.url` |
@@ -18,7 +18,7 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 | `PLAT5_AUDIT_URL` | | Plat5 `audit` public base URL (e.g. `http://audit:3002`). Synthesizes or overrides `services.audit.url` |
 | `PLAT5_AUDIT_INTERNAL_URL` | | Plat5 `audit` internal base URL (e.g. `http://audit:3003`) for `GET /internal/routes` self-discovery |
 | `OPERATOR_AUDIT_URL` | | `operator-audit` public base URL (e.g. `http://operator-audit:5005`). Synthesizes or overrides `services.operator-audit.url` |
-| `AUDIT_MODE` | `sync` | `sync` (required intent-before-forward) or `off`. Any other value refuses boot |
+| `AUDIT_MODE` | `sync` | `sync` (required intent-before-forward) or `off`. Any other value fails boot |
 | `AUDIT_URL` | | Required unless `AUDIT_MODE=off`. `operator-audit`'s internal base URL (e.g. `http://operator-audit:8005`), also sets `services.operator-audit.internal_url` for `GET /internal/routes` |
 | `AUTHORIZER_MODE` | | Optional override for `authorizer.mode` (`authzen` or `disabled`) |
 | `AUTHORIZER_URL` | | Base URL of OpenID AuthZEN 1.0 PDP. Required when `authorizer.mode` is `authzen` |
@@ -41,15 +41,15 @@ Every variable each binary reads. Unset means the default; a blank value counts 
 
 ## operator-audit
 
-`cmd/operator-audit/`, image `ghcr.io/plat5dev/operator-audit`. Commands `migrate`, `serve`, `prune`, and `healthcheck` ([`internals/audit-storage.md`](../internals/audit-storage.md)).
+`cmd/operator-audit/`, image `ghcr.io/plat5dev/operator-audit`. Subcommands: `migrate`, `serve`, `prune`, and `healthcheck` ([`internals/audit-storage.md`](../internals/audit-storage.md)).
 
 | Variable | Default | |
 |----------|---------|--|
 | `PORT` | `5005` | Public listener: `GET /operator-audit-events` (`?node_id=` matches both `nodes` and `created_id`) |
 | `INTERNAL_PORT` | `8005` | `/health/*`, `/metrics`, `/internal/routes`, `/internal/events` (writes and export feed) |
-| `LOG_LEVEL` | `info` | Structured JSON log threshold (`debug`, `info`, `warn`/`warning`, `error`). Invalid fails boot |
-| `DATABASE_URL` | | Required. The owner role for `migrate` and `prune`, the writer for `serve` |
-| `WRITER_ROLE` | | Required by `migrate`. The role it grants the writer's rights |
+| `LOG_LEVEL` | `info` | Structured JSON log threshold (`debug`, `info`, `warn`/`warning`, `error`). Invalid values fail boot |
+| `DATABASE_URL` | | Required. Owner role for `migrate` and `prune`; writer role for `serve` |
+| `WRITER_ROLE` | | Required by `migrate`. Role granted writer privileges |
 | `AUDIT_PENDING_TIMEOUT` | `15m` | Duration (`>= 1s`) after which `pending` events are counted as stale by `operator_audit_stale_pending` |
 | `OPERATOR_SIGNING_PUBLIC_KEYS` | | Optional comma-separated `<kid>=<base64url_pubkey>` (or bare `<base64url_pubkey>`) operator-plane public keys verified on public `:5005` routes (`plane=operator`). When verifying on shared Plat5 upstream services, configure alongside customer keys (`UPSTREAM_SIGNING_PUBLIC_KEYS`) |
 | `UPSTREAM_SIGNING_AUTHORITIES` | | Optional comma-separated list of expected HTTP `Host` authorities (e.g. `operator-audit:5005`) accepted by `X-Plat5-Signature` v2 verification |

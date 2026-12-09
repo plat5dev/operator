@@ -1,14 +1,14 @@
 # Operator
 
-Headless gateway for a Plat5 deployment's operators. Operators authenticate with your operator IdP and call private service APIs at `/services/{service}/{upstream_path…}`, by node id.
+Headless gateway for Plat5 operators. Operators authenticate with a dedicated operator IdP and call private service APIs at `/services/{service}/{upstream_path…}` by node ID.
 
-Plat5's gateway resolves slugs and sends services the caller's member id. This gateway checks an operator JWT, resolves any route node's chain in Plat5 identity, records the request in the operator audit log, evaluates live OpenID AuthZEN 1.0 authorization (or runs with `authorizer.mode: disabled`), strips `/services/{service}`, and forwards the service's own path with the chain and `X-Plat5-Operator-Id`. An operator can act as a member (`X-Plat5-As-Member: <member_id>`) on node-scoped routes and attach a ticket/incident reference (`X-Plat5-Operator-Reason`). The record of who did what (and why) is the operator audit log, which `operator-audit` (also in this repo) keeps in the operator plane's Postgres.
+Unlike Plat5's customer gateway (which resolves slugs and passes the caller's member ID), the operator gateway verifies an operator JWT, resolves any route node's chain in Plat5 identity, logs intent to the operator audit log, evaluates live OpenID AuthZEN 1.0 authorization (unless `authorizer.mode: disabled`), strips `/services/{service}`, and forwards the upstream path with the node chain and `X-Plat5-Operator-Id`. On node-scoped routes, an operator can act as a member (`X-Plat5-As-Member: <member_id>`) and attach a ticket or incident reference (`X-Plat5-Operator-Reason`). Every action and reason is recorded by `operator-audit` (also in this repo) in the operator plane's Postgres.
 
-Plat5 never depends on the operator plane; this repo depends on `github.com/plat5dev/plat5/pkg/config/...` strictly for canonical wire contracts (`IDP_CONFIG_FILE`, `GET /internal/services`). It never calls Plat5's customer gateway, and optionally reads Plat5's control-plane catalog (`GET /internal/services`) plus service self-description manifests (`GET /internal/routes`) for automatic service and route discovery. Serves no UI; a console is a separate client.
+Plat5 never depends on the operator plane. This repo depends on `github.com/plat5dev/plat5/pkg/config/...` only for canonical wire contracts (`IDP_CONFIG_FILE`, `GET /internal/services`), never calls Plat5's customer gateway, and optionally polls Plat5's control-plane catalog (`GET /internal/services`) and service self-description manifests (`GET /internal/routes`) for automatic discovery. It serves no UI; consoles are separate clients.
 
 Contract: [`docs/`](docs/README.md). How to work here: [`AGENTS.md`](AGENTS.md). Run it: [`compose/`](compose/README.md).
 
-In a Plat5 project, `plat5 start` runs it locally as the CLI's operator module: this gateway at `:5410` on `operator.yml`, operator-audit, an operator IdP at `:5411`, and the operator console at `:5412`, on Plat5's network. On its own:
+In a Plat5 project, `plat5 start` runs the operator stack locally as the CLI's operator module: this gateway on `:5410` (from `operator.yml`), `operator-audit`, an operator IdP on `:5411`, and the operator console on `:5412`, all on Plat5's network. To run it standalone:
 
 ```bash
 # With Plat5's compose running (compose/README.md)
@@ -16,7 +16,7 @@ cd compose
 docker compose up --build
 ```
 
-Gateway API on `:5004` (`:5410` in dev compose), health and metrics on `:8004`. operator-audit on `:5005` (reached at `/services/operator-audit/operator-audit-events`) and `:8005` (health, metrics, the gateway's writes). Config is `operator.yml`: core Plat5 services (`identity`, `audit`, `operator-audit`), optional `control_plane` discovery, `authorizer`, and `policy_claims`. Images: `ghcr.io/plat5dev/operator` and `ghcr.io/plat5dev/operator-audit` on `v*` tags.
+The gateway serves its API on `:5004` (`:5410` in dev Compose) and health/metrics on `:8004`. `operator-audit` listens on `:5005` (exposed at `/services/operator-audit/operator-audit-events`) and `:8005` (health, metrics, and gateway writes). `operator.yml` configures core Plat5 services (`identity`, `audit`, `operator-audit`), optional `control_plane` discovery, `authorizer`, and `policy_claims`. Images: `ghcr.io/plat5dev/operator` and `ghcr.io/plat5dev/operator-audit` on `v*` tags.
 
 ## Layout
 
@@ -40,7 +40,7 @@ Gateway API on `:5004` (`:5410` in dev compose), health and metrics on `:8004`. 
 
 ## Tests
 
-Store and role tests need Postgres and skip without it. Each makes its own database and roles, then drops them.
+Store and role tests require Postgres and skip when no database URL is set. Each test creates its own database and roles, then drops them.
 
 ```bash
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable go test ./...

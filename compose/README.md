@@ -1,10 +1,10 @@
 # Compose
 
-In a Plat5 project, `plat5 start` runs operator for you: its operator module runs these images on the project's Postgres and Plat5's network, with an operator IdP and the operator console. The files here run operator on its own: dev beside Plat5's compose, and prod.
+In a Plat5 project, `plat5 start` manages the operator stack automatically via its operator module, sharing the project's Postgres and Plat5 network alongside an operator IdP and operator console. Use the files here to run operator standalone — either in dev alongside Plat5's Compose stack, or in production.
 
 ## Dev
 
-The gateway, Plat5 Auth as the operator IdP (`operator-auth`), an echo service that answers with the request it received, and the operator audit log: Postgres and operator-audit. `operator-audit-migrate` runs once as the schema owner; operator-audit serves as the writer role, which can't change or delete an event.
+Runs the operator gateway, Plat5 Auth as the operator IdP (`operator-auth`), an echo service that returns the forwarded request, and the operator audit stack (Postgres plus `operator-audit`). `operator-audit-migrate` runs once as the schema owner; `operator-audit` serves using a writer role that cannot modify or delete events.
 
 The gateway reaches Plat5's control plane, identity, and audit on Plat5's compose network, so start Plat5 first.
 
@@ -16,7 +16,7 @@ docker compose -f compose/docker-compose.yml up -d --build control-plane identit
 docker compose up --build
 ```
 
-`PLAT5_NETWORK` names Plat5's network when it isn't `plat5_plat5`.
+Set `PLAT5_NETWORK` if Plat5's network is not `plat5_plat5`.
 
 | URL | |
 |-----|--|
@@ -34,7 +34,7 @@ TOKEN=$(curl -s -X POST http://localhost:5411/dev/token \
 op() { curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' "$@"; }
 ```
 
-Make an org, add a person, and act as them (every service is called under `/services/{service}/{path}`):
+Create an organization, add a member, and act as them (every service is called under `/services/{service}/{path}`):
 
 ```bash
 ORG=$(op -X POST http://localhost:5410/services/identity/roots/organization -d '{"display_name":"Acme"}' | jq -r .id)
@@ -60,4 +60,4 @@ cp .env.template .env   # set OPERATOR_VERSION, AUTH_*, AUTHORIZER_URL (or AUTHO
 docker compose -f docker-compose.prod.yml --env-file .env up -d
 ```
 
-Mount your deployment's portable `operator.yml` (`CONFIG_FILE`) with your services and `authorizer` mode, and wire `CONTROL_PLANE_URL`, `IDENTITY_URL`, `AUTHORIZER_URL`, and `AUDIT_MODE` in `.env` ([`docs/reference/config.md`](../docs/reference/config.md)).
+Mount your deployment's portable `operator.yml` (`CONFIG_FILE`) with your services and `authorizer` mode, and configure `CONTROL_PLANE_URL`, `IDENTITY_URL`, `AUTHORIZER_URL`, and `AUDIT_MODE` in `.env` ([`docs/reference/config.md`](../docs/reference/config.md)).

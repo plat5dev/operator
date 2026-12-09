@@ -1,12 +1,12 @@
 # Operator IdP
 
-This gateway validates signed JWT access tokens (RFC 9068) from one or more trusted operator issuers — Okta, Entra ID, Google Workspace, Keycloak, Plat5 Auth, or any issuer that publishes a JWKS. OIDC discovery, ID tokens, and userinfo endpoints aren't required. Never configure the customer IdP here.
+This gateway validates signed JWT access tokens (RFC 9068) from one or more trusted operator issuers—Okta, Entra ID, Google Workspace, Keycloak, Plat5 Auth, or any issuer publishing a JWKS. OIDC discovery, ID tokens, and userinfo endpoints are not required. Never configure the customer IdP here.
 
-How a caller gets a token is the IdP's business. People typically use authorization code with PKCE; automation typically uses client credentials. This gateway only checks the token.
+Token issuance is left to the IdP: people typically use authorization code with PKCE, and automation typically uses client credentials. This gateway only validates the token.
 
 ## Config
 
-Configure either **multi-issuer mode** (`IDP_CONFIG_FILE`, matching Plat5's `schema/idp_auth.json`) or the **single-issuer env shorthand** (`AUTH_*`). The two modes are mutually exclusive; setting both refuses boot.
+Configure either **multi-issuer mode** (`IDP_CONFIG_FILE`, matching Plat5's `schema/idp_auth.json`) or the **single-issuer env shorthand** (`AUTH_*`). The two modes are mutually exclusive; setting both fails boot.
 
 ### Multi-issuer (`IDP_CONFIG_FILE`)
 
@@ -35,15 +35,15 @@ Per-issuer `policy_claims` maps logical claim names declared in `operator.yml` (
 |----------|----------|--|
 | `AUTH_ISSUER` | yes | Must equal the token's `iss` exactly |
 | `AUTH_JWKS_URI` | no | Explicit JWKS URL. When omitted, discovered from `{AUTH_ISSUER}/.well-known/openid-configuration` (falling back to `/.well-known/oauth-authorization-server`). Set explicitly when a container reaches JWKS on an internal address while `iss` stays public |
-| `AUTH_ALLOWED_AUDIENCES` | yes | Comma-separated. The token's `aud` must contain one. Empty or wildcard `*` refuses boot |
+| `AUTH_ALLOWED_AUDIENCES` | yes | Comma-separated list; the token's `aud` must contain one. Empty or wildcard `*` fails boot |
 | `AUTH_OPERATOR_ID_CLAIM` | no | Dotted JSON path to the operator id. Default `sub` |
-| `AUTH_OPERATOR_EMAIL_CLAIM` | no | Dotted JSON path to the operator's email, recorded in the operator audit log. Default `email`. Absent in a token, the operator has no email |
+| `AUTH_OPERATOR_EMAIL_CLAIM` | no | Dotted JSON path to the operator's email, recorded in the operator audit log. Default `email`. If absent from the token, `actor.email` is `null` |
 
 Audiences are required and wildcard `*` is forbidden across both modes. An operator IdP issues tokens for many internal applications; without an explicit audience check, a token for any of them would be accepted as an operator token.
 
 ## Token checks
 
-All of these, or **401**:
+Every check below must pass, or the gateway returns **401**:
 
 - The signature verifies against a JWKS key matching the header `kid`
 - `alg` is asymmetric (RS256, RS384, RS512, ES256, ES384, PS256, PS384, PS512, EdDSA). `none` and HMAC are rejected
@@ -52,7 +52,7 @@ All of these, or **401**:
 - `exp` is present and in the future; `nbf`, when present, is in the past. 60 seconds of clock leeway
 - The operator id claim is present and a non-empty string
 
-The 401 message stays generic. `details.reason` says `expired`, `invalid` or `missing`. It never echoes the token.
+The 401 message stays generic, with `details.reason` set to `expired`, `invalid`, or `missing`. Tokens are never echoed.
 
 ## The actor
 
@@ -65,12 +65,12 @@ The 401 message stays generic. `details.reason` says `expired`, `invalid` or `mi
 
 ## Keys
 
-JWKS is fetched at boot for every configured issuer and retried with backoff until it succeeds. Until every issuer's keys are fetched, `/health/ready` is **503**, and a request for an unfetched issuer is **503**: the token can't be judged. Keys are cached and refreshed every 15 minutes. An unknown `kid` triggers a refetch, at most once every 30 seconds. A failed fetch keeps the cached keys.
+JWKS is fetched at boot for every configured issuer and retried with backoff until it succeeds. Until every issuer's keys are loaded, `/health/ready` returns **503**, and requests for an unfetched issuer return **503** because the token cannot be verified. Keys refresh every 15 minutes; an unknown `kid` triggers a refetch at most once every 30 seconds. Failed refreshes keep the cached keys.
 
 ## Local development
 
-Compose runs [Plat5 Auth](https://github.com/plat5dev/auth) as the operator IdP: its own issuer and database, never the customer one. Dev mode seeds `operator@example.com` / `password` for the browser, and scripts mint a token with `POST /dev/token`. Both are local development only. Plat5 Auth emits standard `sub` and top-level `email` claims by default (opt-out `AUTH_TOKEN_EMAIL=false`), matching the operator defaults `sub` and `email`. See [`compose/README.md`](../../compose/README.md).
+Compose runs [Plat5 Auth](https://github.com/plat5dev/auth) as the operator IdP with its own issuer and database, separate from the customer IdP. Dev mode seeds `operator@example.com` / `password` for browser sign-in and exposes `POST /dev/token` for scripts (both local-dev only). Plat5 Auth emits standard `sub` and top-level `email` claims by default (opt out with `AUTH_TOKEN_EMAIL=false`), matching the operator defaults. See [`compose/README.md`](../../compose/README.md).
 
 ## Switching IdPs
 
-With `IDP_CONFIG_FILE`, you can run the old and new workforce IdPs side by side during migration and remove the old issuer once everyone has moved. Audit events keep the `actor.operator_id` they were recorded with beside `actor.issuer`.
+With `IDP_CONFIG_FILE`, you can run old and new workforce IdPs side by side during a migration and remove the old issuer once everyone has moved. Audit events retain the recorded `actor.operator_id` alongside `actor.issuer`.

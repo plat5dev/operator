@@ -1,10 +1,10 @@
 # Config
 
-This gateway's portable config file: `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). Keep `operator.yml` portable across environments — deployment-specific service URLs and secrets (`IDENTITY_URL`, `IDENTITY_INTERNAL_URL`, `PLAT5_AUDIT_URL`, `PLAT5_AUDIT_INTERNAL_URL`, `OPERATOR_AUDIT_URL`, `AUDIT_URL`, `CONTROL_PLANE_URL`, `AUTHORIZER_URL`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE`, `OPERATOR_UPSTREAM_SIGNING_KEY`) live in environment variables ([`env.md`](env.md)). A missing or invalid file refuses boot.
+Portable config file for the operator gateway, loaded from `CONFIG_FILE` (default `operator.yml`, `/operator.yml` in the image). Keep `operator.yml` environment-agnostic: deployment-specific service URLs and secrets (`IDENTITY_URL`, `IDENTITY_INTERNAL_URL`, `PLAT5_AUDIT_URL`, `PLAT5_AUDIT_INTERNAL_URL`, `OPERATOR_AUDIT_URL`, `AUDIT_URL`, `CONTROL_PLANE_URL`, `AUTHORIZER_URL`, `AUTHORIZER_TIMEOUT`, `AUTHORIZER_TOKEN`, `IDP_CONFIG_FILE`, `OPERATOR_UPSTREAM_SIGNING_KEY`) belong in environment variables ([`env.md`](env.md)). A missing or invalid file prevents boot.
 
 ## Format
 
-In a standard portable deployment, `services` stays empty (`services: {}`) because core Plat5/operator services (`identity`, `audit`, `operator-audit`) are synthesized from environment variables and customer app services are discovered from `CONTROL_PLANE_URL`:
+In a standard portable deployment, `services` stays empty (`services: {}`): core Plat5 and operator services (`identity`, `audit`, `operator-audit`) are synthesized from environment variables, and customer app services are discovered from `CONTROL_PLANE_URL`:
 
 ```yaml
 # Portable operator.yml — no deployment URLs or secrets.
@@ -32,13 +32,13 @@ authorizer:
 policy_claims: [groups, roles, amr]
 ```
 
-Unknown fields and multi-document YAML (`---`) refuse boot.
+Unknown fields and multi-document YAML (`---`) fail boot.
 
 ## Fields
 
 ### `services`
 
-Optional map of service name (`^[a-z][a-z0-9-]{0,63}$`) to service overrides or operator-only services. When core service URL env vars are set (`IDENTITY_URL`, `PLAT5_AUDIT_URL`, `OPERATOR_AUDIT_URL` and their internal URL counterparts), those entries are synthesized or overridden automatically — `services: {}` is valid whenever at least one core service env var or `CONTROL_PLANE_URL` is configured:
+Optional map of service name (`^[a-z][a-z0-9-]{0,63}$`) to service overrides or operator-only services. When core service URL env vars are set (`IDENTITY_URL`, `PLAT5_AUDIT_URL`, `OPERATOR_AUDIT_URL`, and their internal URL counterparts), those entries are synthesized or overridden automatically. `services: {}` is valid whenever at least one core service env var or `CONTROL_PLANE_URL` is set:
 
 | Field | Rule |
 |-------|------|
@@ -62,7 +62,7 @@ When `CONTROL_PLANE_URL` is configured, `GET /health/ready` waits for both JWKS 
 |-------|------|
 | `mode` | `authzen` (default) or `disabled`. Overridden by `AUTHORIZER_MODE` env var when set |
 
-When `mode` is `authzen`, `AUTHORIZER_URL` is required via environment variable (along with optional `AUTHORIZER_TIMEOUT` and `AUTHORIZER_TOKEN`).
+When `mode` is `authzen`, `AUTHORIZER_URL` is required in the environment (along with optional `AUTHORIZER_TIMEOUT` and `AUTHORIZER_TOKEN`).
 
 ### `policy_claims` (optional)
 
@@ -70,4 +70,4 @@ List of logical claim keys (matching `^[\x21-\x7e]{1,256}$`, up to 32) extracted
 
 ## Reloading
 
-`CONFIG_FILE` can be reloaded without restarting via `POST /reload` on `INTERNAL_PORT` or `SIGHUP`. If invalid, the reload is refused (**422** on `POST /reload`) and the previous config stays active.
+`CONFIG_FILE` reloads live via `POST /reload` on `INTERNAL_PORT` or `SIGHUP`. Invalid configs are rejected (**422** on `POST /reload`), leaving the previous config active.

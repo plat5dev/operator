@@ -1,23 +1,23 @@
 # Gateway
 
-The operator gateway (`cmd/operator/`). How it decides a request: [requests](../concepts/requests.md). Config: [`reference/config.md`](config.md). Headers: [`reference/headers.md`](headers.md). Environment: [`reference/env.md`](env.md#gateway).
+Reference for the operator gateway (`cmd/operator/`). See [requests](../concepts/requests.md) for request flow, [`reference/config.md`](config.md) for config, [`reference/headers.md`](headers.md) for headers, and [`reference/env.md`](env.md#gateway) for environment variables.
 
 ## Identity
 
-On a matched route template with `node`, this gateway calls Plat5 identity's public service API at `IDENTITY_URL` (or `services.identity.url`), with the request's `X-Request-ID`:
+On a matched route template with `node`, the gateway calls Plat5 identity's public service API at `IDENTITY_URL` (or `services.identity.url`), forwarding the request's `X-Request-ID`:
 
 | Call | For | Answer |
 |------|-----|--------|
-| `GET /nodes/{node_id}` | The route node and its `ancestors`, root first | **404**: not found (**404** to the client). An invalid node or inconsistent ancestors is identity failing |
-| `GET /nodes/{root_id}/members/{member_id}` | Acting as a member, the member from `X-Plat5-As-Member` | `status: active` passes. **404**, or any other status, is a member not active in the tree (**400** to the client) |
+| `GET /nodes/{node_id}` | The route node and its `ancestors`, root first | **404**: not found (**404** to client). An invalid node or inconsistent ancestors counts as identity failure |
+| `GET /nodes/{root_id}/members/{member_id}` | Member from `X-Plat5-As-Member` | `status: active` passes. **404** or any other status means the member is not active in the tree (**400** to client) |
 
-Any other answer, a timeout (2 seconds per call), or a transport error is identity unreachable: **503**.
+Any other response, a timeout (2 seconds per call), or a transport error means identity is unreachable (**503**).
 
 ### Cache
 
-A node's kind and parent never change, and ids are never reused, so each node's place in the tree is cached for the life of the process, up to 100,000 nodes. A full cache is cleared and refilled. Status isn't cached. Not-found answers aren't cached.
+Because a node's kind and parent never change and ids are never reused, each node's tree position is cached for the life of the process (up to 100,000 nodes; a full cache clears and refills). Status and not-found responses are not cached.
 
-Member lookups aren't cached: a removed member is refused on the next request.
+Member lookups are never cached, so a removed member is rejected on the next request.
 
 ## Authorizer (OpenID AuthZEN 1.0)
 
@@ -30,13 +30,13 @@ When `authorizer.mode` is `authzen` (default), every valid service request calls
   - When unscoped: `{ "type": "service", "id": "<service>", "properties": { "plat5_permissions"?: […] } }`.
 - **Context:** `{ "client_ip": "…", "request_id": "…", "params"?: {…} }`.
 
-`decision: true` forwards; `decision: false` answers **403** `FORBIDDEN` (passing a string `context.reason` from the PDP into `error.details.reason` and recording `{ "policy_reason": "…" }` in the audit outcome). Transport errors, timeouts, redirects, non-2xx responses, or invalid JSON answer **503** `SERVICE_UNAVAILABLE`.
+`decision: true` forwards the request; `decision: false` returns **403** `FORBIDDEN` (passing any string `context.reason` from the PDP into `error.details.reason` and recording `{ "policy_reason": "…" }` in the audit outcome). Transport errors, timeouts, redirects, non-2xx responses, or invalid JSON return **503** `SERVICE_UNAVAILABLE`.
 
 When `authorizer.mode` is `disabled`, the gateway logs `authorizer: disabled` at warn level at boot and permits every authenticated request.
 
 ## Route checks
 
-`POST /access/routes` lets an operator console hide controls the logged-in operator cannot use. Authenticated with the operator JWT; not audited and never forwards.
+`POST /access/routes` lets an operator console hide controls the signed-in operator cannot use. Authenticated with the operator JWT; never audited and never forwarded.
 
 ```json
 POST /access/routes
@@ -63,15 +63,15 @@ Authorization: Bearer …
 
 ## Client IP
 
-What an audit event records as `ip`, and what AuthZEN receives in `context.client_ip`.
+Used as `ip` in audit events and `context.client_ip` in AuthZEN requests.
 
-The TCP peer, unless the peer is in `TRUSTED_PROXIES` (comma-separated addresses and CIDRs). Then `X-Forwarded-For` is walked from the right, past trusted proxies, and the first address that isn't one is the client. Nothing left of an untrusted hop is read.
+Defaults to the direct TCP peer. When that peer is in `TRUSTED_PROXIES` (comma-separated addresses and CIDRs), the gateway walks `X-Forwarded-For` from the right past trusted proxies and takes the first untrusted address; anything left of an untrusted hop is ignored.
 
-`TRUSTED_PROXIES` also governs proxy-trust headers: inbound W3C `traceparent` extraction and `X-Forwarded-Proto: https` HSTS detection happen **only** when the direct TCP peer is in `TRUSTED_PROXIES`; untrusted peers have `X-Forwarded-*`, `Forwarded`, `Traceparent`, `Tracestate`, and `Baggage` stripped. `TRUSTED_PROXIES` empty (the default): `X-Forwarded-For` and client `traceparent` are ignored.
+`TRUSTED_PROXIES` also governs proxy-trust headers: inbound W3C `traceparent` extraction and `X-Forwarded-Proto: https` HSTS detection happen **only** when the direct TCP peer is in `TRUSTED_PROXIES`. Untrusted peers have `X-Forwarded-*`, `Forwarded`, `Traceparent`, `Tracestate`, and `Baggage` stripped. When `TRUSTED_PROXIES` is empty (the default), `X-Forwarded-For` and client `traceparent` are ignored.
 
 ## CORS
 
-`CORS_ALLOWED_ORIGINS` lists the origins whose browser clients may call. An `Origin` in the list is echoed with `Vary: Origin`, and its preflight is answered here: **204**, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent`) and `Access-Control-Max-Age: 600`. Responses expose `X-Request-ID`. Empty means no CORS headers. There is no wildcard, and credentials mode isn't used.
+`CORS_ALLOWED_ORIGINS` lists browser origins allowed to call the gateway. Matching `Origin` headers are echoed with `Vary: Origin`, and preflights are answered directly with **204**, `Access-Control-Allow-Methods`, `Access-Control-Allow-Headers` (`Authorization, Content-Type, X-Plat5-As-Member, X-Plat5-Operator-Reason, X-Request-ID, traceparent`), and `Access-Control-Max-Age: 600`. Responses expose `X-Request-ID`. When empty, no CORS headers are sent. Wildcards and credentials mode are not supported.
 
 ## Security headers
 
@@ -85,11 +85,11 @@ On every API-port response, errors included:
 
 ## Boot, reload and ready
 
-Boot refuses a missing or invalid `CONFIG_FILE`, missing operator IdP config, invalid `TRUSTED_PROXIES`, invalid signing key config, `authorizer.mode: authzen` without `AUTHORIZER_URL`, or `AUDIT_MODE=sync` without `AUDIT_URL`. JWKS, service `/internal/routes` manifests, and (when configured) the control-plane `/internal/services` feed run in the background.
+Boot fails on a missing or invalid `CONFIG_FILE`, missing operator IdP config, invalid `TRUSTED_PROXIES`, invalid signing key config, `authorizer.mode: authzen` without `AUTHORIZER_URL`, or `AUDIT_MODE=sync` without `AUDIT_URL`. JWKS, service `/internal/routes` manifests, and (when configured) the control-plane `/internal/services` feed refresh in the background.
 
-`CONFIG_FILE` can be reloaded without restarting via `POST /reload` on `INTERNAL_PORT` or `SIGHUP`. If invalid, reload is refused (**422** on `POST /reload`) and the previous config stays active.
+`CONFIG_FILE` reloads live via `POST /reload` on `INTERNAL_PORT` or `SIGHUP`. Invalid configs are rejected (**422** on `POST /reload`), leaving the previous config active.
 
-`/health/ready` is **200** once JWKS has been fetched for all configured issuers (and, when `CONTROL_PLANE_URL` is set, the initial control-plane snapshot has been loaded), otherwise **503**. Neither identity, authorizer, nor operator-audit is part of ready.
+`/health/ready` returns **200** once JWKS has been fetched for all configured issuers (and, when `CONTROL_PLANE_URL` is set, the initial control-plane snapshot is loaded), and **503** otherwise. Identity, authorizer, and `operator-audit` are not part of readiness.
 
 ## Errors
 
@@ -132,4 +132,4 @@ Prometheus text format on `/metrics`, `INTERNAL_PORT`.
 | `operator_audit_intent_duration_seconds` | `result` | Histogram. Time the client waited on the intent |
 | `operator_audit_outcome_queue` | | Outcomes waiting to be sent |
 
-operator-audit reports `operator_audit_stale_pending`: events from the last 24 hours still `pending` after 10 minutes, checked every minute.
+`operator-audit` also exposes `operator_audit_stale_pending`: events from the last 24 hours still `pending` after 10 minutes, checked every minute.

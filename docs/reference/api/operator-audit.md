@@ -1,6 +1,6 @@
 # operator-audit API
 
-The operator audit event, its read API, and the gateway's writes. Concept: [audit](../../concepts/audit.md).
+Operator audit event schema, read API, internal write endpoints, and export feed. Concept: [audit](../../concepts/audit.md).
 
 ## Event
 
@@ -72,7 +72,7 @@ Not in an event: request or response bodies, the query string, headers other tha
 GET /operator-audit-events
 ```
 
-On operator-audit's public port, reached through the gateway at `GET /services/operator-audit/operator-audit-events`, so each read is itself an event.
+Served on `operator-audit`'s public port and reached through the gateway at `GET /services/operator-audit/operator-audit-events`, so each read is itself audited.
 
 | Query | |
 |-------|--|
@@ -87,17 +87,17 @@ On operator-audit's public port, reached through the gateway at `GET /services/o
 | `params[<name>]` | A path param's value, e.g. `params[member_id]=01j9zx6n…`. One per name; several names AND |
 | `occurred_after`, `occurred_before` | RFC 3339. After is inclusive, before is exclusive |
 
-Filters AND. An unknown query param, a repeated one, or a malformed value → **422** `VALIDATION_ERROR`.
+Filters combine with AND. Unknown query params, repeated params, or malformed values return **422** `VALIDATION_ERROR`.
 
 ```json
 { "audit_events": [ ... ], "has_more": false }
 ```
 
-Ordered by `id`, newest first, as Plat5's audit reads are. `starting_after` continues the walk to older events.
+Results are ordered by `id`, newest first (matching Plat5's audit reads). Pass `starting_after` to page through older events.
 
 ## Internal API
 
-On operator-audit's `INTERNAL_PORT`, not routed through the gateway. It takes no token: the internal port is reachable only inside the deployment's network, never exposed outside it, as Plat5's internal ports are. The gateway is its only caller.
+Served on `operator-audit`'s `INTERNAL_PORT` and not routed through the gateway. Like Plat5's internal ports, it takes no token and must only be reachable on the private deployment network; the gateway is its only caller.
 
 ### Intent
 
@@ -122,9 +122,9 @@ PUT /internal/events/{request_id}
 | Malformed | **422**. See below |
 | Postgres unavailable | **503**. The gateway retries |
 
-Malformed includes: `occurred_at` more than 24 hours from operator-audit's clock; `route` and `path` both set or both `null`; `route` set without `service`; `root_id` other than `nodes[0].id`, or set with `nodes` empty; `nodes` or `acting_as` without a `route`; `acting_as` with `nodes` empty; more than 32 nodes; `reason` empty or over 256 characters. A retry sends the same body. Unknown fields are ignored, so a newer gateway can send more.
+Malformed requests include: `occurred_at` more than 24 hours from `operator-audit`'s clock; `route` and `path` both set or both `null`; `route` set without `service`; `root_id` differing from `nodes[0].id` or set when `nodes` is empty; `nodes` or `acting_as` set without `route`; `acting_as` set when `nodes` is empty; more than 32 nodes; or `reason` empty or over 256 characters. Retries send the same body. Unknown fields are ignored so newer gateways remain forward-compatible.
 
-**Single-write finalized events.** For requests that end immediately before forwarding (for example, pre-forward rejections), `PUT /internal/events/{request_id}` may also carry a final `outcome` (`rejected`, `responded`, or `no_response`) together with `status`, `response_bytes` (defaults to `0` if omitted), `details`, and `created_id`. operator-audit writes the finalized event atomically in one transaction and assigns its export `seq`; no follow-up `PATCH` is needed. When `outcome` is omitted or `"pending"`, `status`, `response_bytes`, `details`, and `created_id` must be omitted or `null` (otherwise **422**). Final outcome field rules match [Outcome](#outcome) below.
+**Single-write finalized events.** For requests that end immediately before forwarding (such as pre-forward rejections), `PUT /internal/events/{request_id}` may include a final `outcome` (`rejected`, `responded`, or `no_response`) along with `status`, `response_bytes` (defaults to `0` if omitted), `details`, and `created_id`. `operator-audit` writes the finalized event atomically in one transaction and assigns its export `seq`, requiring no follow-up `PATCH`. When `outcome` is omitted or `"pending"`, `status`, `response_bytes`, `details`, and `created_id` must be omitted or `null` (otherwise **422**). Final outcome field rules match [Outcome](#outcome) below.
 
 ### Outcome
 
@@ -141,7 +141,7 @@ PATCH /internal/events/{request_id}
 | Malformed, or `outcome: pending` | **422** |
 | Postgres unavailable | **503**. The gateway retries |
 
-`occurred_at` is optional; when sent (echoing the intent's timestamp), operator-audit prunes the update to that partition. `status` may be `null` only when the client was gone before an answer, so never with `responded`. `details` may be set on `responded` or `rejected`; `created_id` may be set only with `responded`. `response_bytes` is a non-negative integer.
+`occurred_at` is optional; when provided (echoing the intent's timestamp), `operator-audit` prunes the update to that partition. `status` may be `null` only when the client disconnected before receiving a response, so never with `responded`. `details` is allowed on `responded` or `rejected`; `created_id` is allowed only on `responded`. `response_bytes` must be a non-negative integer.
 
 ### Export
 

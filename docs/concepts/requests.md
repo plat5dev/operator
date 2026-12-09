@@ -1,6 +1,6 @@
 # Requests
 
-How this gateway decides a request: the credential, the order, service routing, route templates and node resolution, acting as a member, reason headers, AuthZEN authorization, and forwarding. The shapes are in [reference](../README.md#reference): [config](../reference/config.md), [headers](../reference/headers.md), [gateway](../reference/gateway.md).
+How this gateway processes a request: credentials, evaluation order, service routing, route templates, node resolution, acting as a member, reason headers, AuthZEN authorization, and forwarding. See [reference](../README.md#reference) for exact shapes: [config](../reference/config.md), [headers](../reference/headers.md), [gateway](../reference/gateway.md).
 
 ## Credential
 
@@ -30,7 +30,7 @@ Every request, in order:
 9. **Forward**, stripping `/services/{service}` from the path and setting the headers below.
 10. **Outcome**, in the background, when audit is on.
 
-Authentication comes first: an unauthenticated caller learns nothing about the service list. With audit on, every request past authentication (other than `POST /access/routes`) is an event, including **400**, **403**, **404**, and **503**, and its intent is written before anything answers it.
+Authentication runs first so unauthenticated callers learn nothing about configured services. With audit on, every request past authentication (except `POST /access/routes`) produces an event—including **400**, **403**, **404**, and **503**—with its intent written before the gateway responds.
 
 ## Service routing and route templates
 
@@ -55,12 +55,12 @@ For a known service, the gateway checks its route templates in priority order:
 
 ## The route node
 
-When a matched route template names `node`, this gateway asks identity for the node and each ancestor, root first: the chain.
+When a matched route template names `node`, the gateway fetches the node and its ancestors (root first) from identity to build the chain:
 
 - **Sent as Plat5 sends it.** The service gets `X-Plat5-<Kind>-Id` for each node in the chain ([`reference/headers.md`](../reference/headers.md)).
-- **Recorded.** The chain is the audit event's `nodes`, so the operator log can be read for a node and everything below it.
+- **Recorded.** The chain is stored as the audit event's `nodes`, so the operator log can be queried for a node and everything below it.
 - **Sent to AuthZEN.** The leaf node becomes `resource` (`{ type: kind, id }`) with `root_id`, `<kind>_id`, and `nodes` in `resource.properties`.
-- **Not found** → **404** `NOT_FOUND`. Deleted and purged nodes are found: their chain is sent like any other, and the service applies its own state rules.
+- **Not found** → **404** `NOT_FOUND`. Deleted and purged nodes still resolve; their chain is forwarded as usual, and the service enforces its own state rules.
 
 ## Acting as a member
 
@@ -95,20 +95,20 @@ Clients may send `X-Plat5-Operator-Reason` (for example, a support ticket or inc
 
 The upstream path (with `/services/{service}` stripped), query string, and body are forwarded unchanged; the body isn't read.
 
-This gateway refuses paths it could read differently from the service: dot segments (`.`, `..`), empty segments (`//`), backslashes, and encoded `/` or `\` in a segment. Those are **400**.
+This gateway rejects paths it could interpret differently from the upstream service—dot segments (`.`, `..`), empty segments (`//`), backslashes, and encoded `/` or `\` in a segment—with **400**.
 
-Before forwarding, this gateway strips `Authorization`, `Cookie`, `X-API-Key` and every incoming `X-Plat5-*` header, then sets its own. A client can't name a node, a member, or an operator, and the service never sees an operator's credential or reason header.
+Before forwarding, the gateway strips `Authorization`, `Cookie`, `X-API-Key`, and every incoming `X-Plat5-*` header, then injects its own. Clients cannot spoof a node, member, or operator, and services never see an operator's credential or reason header.
 
-Upstream status and body pass through untranslated. An upstream that can't be reached, times out, or fails mid-response → **502**.
+Upstream status codes and bodies pass through unchanged. If an upstream is unreachable, times out, or fails mid-response, the gateway returns **502**.
 
 ## Request id and tracing
 
-This gateway always generates a fresh server-side request id for every request (client-supplied `X-Request-ID` is ignored). The id is sent upstream, to identity, and to AuthZEN, returned on every response, and is the audit event's key. Inbound W3C `traceparent` is extracted **only** when the direct TCP peer is in `TRUSTED_PROXIES`; raw client `Traceparent`/`Tracestate`/`Baggage` headers are always stripped before the gateway injects its own active trace context upstream.
+This gateway always generates a fresh server-side request id for every request (client-supplied `X-Request-ID` is ignored). The id is sent upstream, to identity, and to AuthZEN, returned on every response, and used as the audit event's key. Inbound W3C `traceparent` is extracted **only** when the direct TCP peer is in `TRUSTED_PROXIES`; raw client `Traceparent`/`Tracestate`/`Baggage` headers are always stripped before the gateway injects its own active trace context upstream.
 
 ## Lists
 
-A service never filters a response by operator, and this gateway never filters a response body. Which customers an operator may see is the AuthZEN authorizer's question, per request.
+Services never filter responses by operator, and this gateway never filters response bodies. Which customers an operator may see is decided per request by the AuthZEN authorizer.
 
 ## Errors
 
-The Plat5 envelope (Plat5 `docs/reference/standards.md`): clients branch on `code` and HTTP status, and `message` is safe to show. Every case: [`reference/gateway.md`](../reference/gateway.md#errors).
+Errors use the Plat5 envelope (Plat5 `docs/reference/standards.md`): clients branch on `code` and HTTP status, and `message` is safe to display. See [`reference/gateway.md`](../reference/gateway.md#errors) for every error case.

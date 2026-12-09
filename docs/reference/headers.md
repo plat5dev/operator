@@ -1,6 +1,6 @@
 # Headers
 
-Every header this gateway sets, strips or reads. Plat5 defines `X-Plat5-*` headers other than `X-Plat5-Operator-Id` and `X-Plat5-Operator-Reason` (Plat5 `docs/reference/headers.md`); this gateway sends Plat5's headers with Plat5's meaning and values. Why: [requests](../concepts/requests.md).
+Every header this gateway reads, sets, or strips. Plat5 defines all `X-Plat5-*` headers except `X-Plat5-Operator-Id` and `X-Plat5-Operator-Reason` (Plat5 `docs/reference/headers.md`); this gateway sends Plat5's headers with Plat5's semantics and values. See [requests](../concepts/requests.md) for the rationale.
 
 ## From clients
 
@@ -21,7 +21,7 @@ Every header this gateway sets, strips or reads. Plat5 defines `X-Plat5-*` heade
 | `Content-Digest` | When `OPERATOR_UPSTREAM_SIGNING_KEY` is set and request body is ≤ 64 KiB (including 0-byte empty bodies) | RFC 9530 SHA-256 digest (`sha-256=:<standard_base64>:`) computed by this gateway and bound into `X-Plat5-Signature` v2 (`sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:` for empty bodies). Streaming bodies > 64 KiB omit the header (empty digest line in signature payload) |
 | `X-Plat5-Signature` | When `OPERATOR_UPSTREAM_SIGNING_KEY` is set | Ed25519 request signature in Plat5's **`v2`** format: `v2,plane=operator,kid=<kid>,t=<unix_seconds>,sig=<base64url_nopad>` (see [Upstream signing v2](#upstream-signing-v2)) |
 
-Never sent: the operator's token, the operator's email or claims, `X-Plat5-Operator-Reason`, `X-Plat5-User-Id`, the member's bindings.
+Never sent upstream: the operator's token, email, or claims; `X-Plat5-Operator-Reason`; `X-Plat5-User-Id`; or the member's bindings.
 
 ### Upstream signing (`v2`)
 
@@ -54,13 +54,13 @@ operator
 
 | Header | Direction | Why |
 |--------|-----------|-----|
-| `Authorization`, `Cookie`, `X-API-Key` | Request | The operator's credential, or one that isn't accepted here. Never reaches a service |
-| Every `X-Plat5-*`, `Content-Digest` | Request, before this gateway sets its own | A client can't name a node, a member, a reason, an operator, a signature, or a body digest (`X-Plat5-As-Member` and `X-Plat5-Operator-Reason` are read here first) |
-| `Traceparent`, `Tracestate`, `Baggage` | Request, before injection | Prevent untrusted clients from spoofing trace context (extracted only from `TRUSTED_PROXIES`) |
-| `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded` | Request, when direct TCP peer is not in `TRUSTED_PROXIES` | Prevent untrusted callers from spoofing proxy metadata |
-| `X-Request-ID` | Request and response | This gateway owns the request id |
-| Every `X-Plat5-Audit-*` | Response | What the service tells the audit log ([audit](../concepts/audit.md#what-a-service-adds)). Read first when audit is on; stripped on every route, audit on or off |
-| `Access-Control-*` | Response | This gateway owns CORS |
+| `Authorization`, `Cookie`, `X-API-Key` | Request | Operator credential or unsupported auth header; never reaches a service |
+| Every `X-Plat5-*`, `Content-Digest` | Request, before this gateway sets its own | Prevents clients from spoofing nodes, members, reasons, operators, signatures, or body digests (`X-Plat5-As-Member` and `X-Plat5-Operator-Reason` are read first) |
+| `Traceparent`, `Tracestate`, `Baggage` | Request, before injection | Prevents untrusted clients from spoofing trace context (extracted only from `TRUSTED_PROXIES`) |
+| `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-Port`, `Forwarded` | Request, when direct TCP peer is not in `TRUSTED_PROXIES` | Prevents untrusted callers from spoofing proxy metadata |
+| `X-Request-ID` | Request and response | Gateway owns the request id |
+| Every `X-Plat5-Audit-*` | Response | Service audit metadata ([audit](../concepts/audit.md#what-a-service-adds)); read first when audit is on, stripped on every route regardless |
+| `Access-Control-*` | Response | Gateway owns CORS |
 
 ## From services
 

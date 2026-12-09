@@ -1,6 +1,6 @@
 # Operator docs
 
-`docs/` is law. Concepts hold the rules, reference holds the shapes; [`concepts/model.md`](concepts/model.md) wins on conflict. Plat5's docs govern Plat5's side of shared contracts (service APIs, headers, and [`standards.md`](https://github.com/plat5dev/plat5/blob/master/docs/reference/standards.md)).
+`docs/` is authoritative: concepts define the rules, reference defines the shapes, and [`concepts/model.md`](concepts/model.md) wins on conflict. Plat5's docs govern Plat5's side of shared contracts (service APIs, headers, and [`standards.md`](https://github.com/plat5dev/plat5/blob/master/docs/reference/standards.md)).
 
 ## Concepts
 
