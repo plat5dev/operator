@@ -366,19 +366,20 @@ func TestParseRealPlat5ServicesFeedContract(t *testing.T) {
 	// Generate a live GET /internal/services feed using plat5/pkg/config.ServedOf
 	// so any contract drift between control-plane and operator fails PR CI immediately (Q-3).
 	rawPlat5 := `
-kinds:
-  organization:
-    path: /orgs/{organization}
-    list_permission: organization:read
-  project:
-    parent: organization
-    path: /projects/{project}
-    list_permission: project:read
-roles:
-  admin:
-    bindable_at: [organization, project]
-    permissions: ["*"]
-creator_role: admin
+tenancy:
+  kinds:
+    organization:
+      path: /orgs/{organization}
+      list_permission: organization:read
+    project:
+      parent: organization
+      path: /projects/{project}
+      list_permission: project:read
+  roles:
+    admin:
+      bindable_at: [organization, project]
+      permissions: ["*"]
+  creator_role: admin
 services:
   billing:
     url: http://billing:4000
